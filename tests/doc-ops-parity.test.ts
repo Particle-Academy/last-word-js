@@ -423,6 +423,21 @@ cases.push(
     { op: "doc.replace", doc: { blocks: [p("replaced")] } },
     { op: "blocks.insert", path: "/blocks", index: 1, block: p("after") },
   ] },
+  // last-word#14: the skips reduceWithReport() names, each with its code.
+  { name: "reduce: the skips the report names", a: { ...lwOpsDoc(), odd: { children: "not a list" } }, ops: [
+    { op: "items.replace", path: "/blocks", index: 3, item: { runs: [] } },
+    { op: "items.replace", path: "/blocks/3/items", index: 0, block: { runs: [] } },
+    { op: "blocks.replace", path: "/blocks", index: 8, block: p("past the end") },
+    { op: "items.move", path: "/blocks/3/items", from: 2, to: 0 },
+    { op: "blocks.move", path: "/blocks", from: 0, to: "end" },
+    { op: "rows.replace", path: "/blocks/4/rows", row: { cells: [] } },
+    { op: "cells.insert", path: "/blocks/4/rows/0/cells", index: 0 },
+    { op: "items.remove", path: "/blocks/3/items/1/children", index: 0 },
+    { op: "items.insert", path: "/odd/children", index: 0, item: { runs: [] } },
+    { op: "blocks.frobnicate", path: "/blocks" },
+    { op: "blocks.remove", path: "/blocks", index: 7 },
+    { op: "blocks.remove", path: "/blocks", index: 7 },
+  ] },
   { name: "reduce: one op, not a list", a: lwOpsDoc(), ops: { op: "blocks.remove", path: "/blocks", index: 0 } },
   { name: "reduce: an empty op list", a: lwOpsDoc(), ops: [] },
 );
@@ -473,6 +488,10 @@ describe.skipIf(!HAS_PHP)("cross-engine ops parity (PHP vs TS)", () => {
       // And replaying them gives the same document.
       const tsReduced = JSON.parse(JSON.stringify(Agent.reduce(testCase.a, tsOps)));
       expect(normalize(tsReduced)).toEqual(normalize(phpResult.reduced));
+
+      // And both skip the same ops, for the same reason, in the same words
+      // (last-word#14). A diff's ops all apply, so its report is empty.
+      expect(Agent.reduceWithReport(testCase.a, tsOps).skipped).toEqual(phpResult.skipped);
 
       if (testCase.b !== undefined) {
         // No ops means the two write the same file, not that they are the same JSON.

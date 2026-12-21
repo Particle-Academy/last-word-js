@@ -39,6 +39,8 @@ commands.
 - **For an LLM:** `jsonSchema()` for tool-use, `guide()` for the agent guide
   below, `describe(doc)` for a plain-text summary.
 - **Versions as ops:** `diff`, `reduce`, `opSchema`, `equivalent`.
+  `reduceWithReport(doc, ops)` returns `{document, skipped}`: reduce()'s
+  document plus each skipped op as `{index, op, code, reason}`.
 
 ## Agent guide
 

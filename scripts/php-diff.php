@@ -9,7 +9,8 @@ declare(strict_types=1);
  * core is zero-dependency) — no composer needed.
  *
  *   php php-diff.php <case.json>     {"a": ..., "b": ...}
- *                                    -> {"ops": Agent::diff(a, b), "reduced": Agent::reduce(a, ops)}
+ *                                    -> {"ops": Agent::diff(a, b), "reduced": Agent::reduce(a, ops),
+ *                                        "skipped": Agent::reduceWithReport(a, ops)["skipped"]}
  *
  * The file may also hold a LIST of cases, answered with a list of results in the
  * same order, so a suite pays for one PHP process rather than one per case. A
@@ -41,8 +42,8 @@ spl_autoload_register(function (string $class): void {
 // Fail loudly if the autoloader found nothing, or found a PHP last-word too old
 // to diff. Without this every case answers "class not found", which reads like
 // a parity failure rather than a missing or stale checkout.
-if (! class_exists(\LastWord\Agent::class) || ! class_exists(\LastWord\Ops\DocDiff::class)) {
-    fwrite(STDERR, "LastWord\\Agent or LastWord\\Ops\\DocDiff not found. Set LAST_WORD_PHP_SRC to the src/ directory of PHP last-word 0.6.0 or later.\n");
+if (! class_exists(\LastWord\Agent::class) || ! class_exists(\LastWord\Ops\DocDiff::class) || ! method_exists(\LastWord\Agent::class, 'reduceWithReport')) {
+    fwrite(STDERR, "LastWord\\Agent::reduceWithReport or LastWord\\Ops\\DocDiff not found. Set LAST_WORD_PHP_SRC to the src/ directory of a PHP last-word with reduceWithReport (main after 0.21.0, last-word#14).\n");
     exit(3);
 }
 
@@ -70,7 +71,13 @@ $run = static function (array $case): array {
             ? $case['ops']
             : \LastWord\Agent::diff($case['a'], $case['b']);
 
-        return ['ops' => $ops, 'reduced' => \LastWord\Agent::reduce($case['a'], $ops)];
+        // `skipped` pins reduceWithReport() (PHP last-word#14). Its `document`
+        // is reduce()'s by construction; `reduced` still comes from reduce().
+        return [
+            'ops' => $ops,
+            'reduced' => \LastWord\Agent::reduce($case['a'], $ops),
+            'skipped' => \LastWord\Agent::reduceWithReport($case['a'], $ops)['skipped'],
+        ];
     } catch (\Throwable $e) {
         return ['error' => get_class($e).': '.$e->getMessage()];
     }

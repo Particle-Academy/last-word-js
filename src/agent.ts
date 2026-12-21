@@ -13,7 +13,7 @@ import { fromMarkdown } from "./markdown/from-markdown";
 import { toMarkdown } from "./markdown/to-markdown";
 import { DocDiff } from "./ops/doc-diff";
 import { DocOpSchema } from "./ops/doc-op-schema";
-import { DocReducer } from "./ops/doc-reducer";
+import { DocReducer, type SkippedOp } from "./ops/doc-reducer";
 import { isList, valuesOf } from "./ops/php";
 import type { DocOp } from "./ops/types";
 import { DocReader } from "./reader/doc-reader";
@@ -376,6 +376,20 @@ export const Agent = {
     // PHP's `$opOrOps === [] || array_is_list($opOrOps)`: an array, or an
     // object keyed exactly "0".."n-1", which is how PHP sees `{}` too.
     return DocReducer.applyAll(doc, isList(opOrOps) ? valuesOf(opOrOps) : [opOrOps]);
+  },
+
+  /**
+   * `reduce()`, plus each op it skipped and why: `{document, skipped}`, where
+   * each entry of `skipped` is `{index, op, code, reason}`: the op's position
+   * in the list (0 for a single op), its name (null when it is not a string),
+   * a stable code and a message. `document` is exactly what `reduce()`
+   * returns: the report comes from the same decision that skips the op. The
+   * codes (`DocReducer.SKIP_CODES`) and messages are PHP
+   * `Agent::reduceWithReport`'s.
+   */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  reduceWithReport(doc: Any, opOrOps: DocOp | readonly DocOp[]): { document: Record<string, any>; skipped: SkippedOp[] } {
+    return DocReducer.applyAllWithReport(doc, isList(opOrOps) ? valuesOf(opOrOps) : [opOrOps]);
   },
 
   /** JSON Schema for one document op. */

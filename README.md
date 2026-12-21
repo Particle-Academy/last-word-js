@@ -213,8 +213,8 @@ byte for byte.
   blockquotes, images, `---`)
 - `describe(doc)` → plain-text summary (title, block counts, word count)
 - `jsonSchema()` → JSON Schema for LLM tool-use
-- `diff(a, b)` / `reduce(doc, opOrOps)` / `opSchema()` / `equivalent(a, b)` →
-  document versions as ops (see below)
+- `diff(a, b)` / `reduce(doc, opOrOps)` / `reduceWithReport(doc, opOrOps)` /
+  `opSchema()` / `equivalent(a, b)` → document versions as ops (see below)
 - `version()` → package version
 
 Markdown is lossy only where GFM has no syntax: underline / color / highlight
@@ -317,6 +317,22 @@ index:
 `to`. `reduce` never modifies its input and skips any op whose path, position
 or key does not resolve. `opSchema()` is the JSON Schema for one op, for
 validating ops on the wire or registering the vocabulary as an LLM tool.
+
+`reduce` says nothing about an op it skipped. `reduceWithReport` returns the
+same document plus one entry per skipped op:
+
+```ts
+const { document, skipped } = Agent.reduceWithReport(doc, ops);
+// document: exactly what Agent.reduce(doc, ops) returns
+// skipped:  [{ index: 2, op: "items.replace", code: "wrong-list-kind",
+//              reason: "items ops edit a list whose path ends in /items or /children." }]
+```
+
+`index` is the op's position in the list (0 for a single op). The codes are a
+closed list, `DocReducer.SKIP_CODES`: `unknown-op`, `invalid-doc`,
+`invalid-key`, `invalid-path`, `wrong-list-kind`, `path-unresolved`,
+`not-a-list`, `missing-value`, `invalid-index` and `index-out-of-range`, with
+the same messages PHP's `Agent::reduceWithReport` gives.
 
 ## One page setup, for now
 
