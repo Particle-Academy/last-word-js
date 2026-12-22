@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-22
+
 ### Added
 
 - **`Agent.reduceWithReport(doc, ops)` says which ops `reduce()` skipped, and why** (Particle-Academy/last-word#14). `reduce()` skips an op it cannot place (an `items.replace` at `/blocks`, a value under `block` where `item` is expected, an index past the end, an unknown `op`) and returns the document unchanged without a word. `reduceWithReport()` returns `{document, skipped}`: `document` is exactly what `reduce()` returns, and each skipped op is `{index, op, code, reason}` (types `SkippedOp`, `SkipCode`). Codes, a closed list in `DocReducer.SKIP_CODES`: `unknown-op`, `invalid-doc`, `invalid-key`, `invalid-path`, `wrong-list-kind`, `path-unresolved`, `not-a-list`, `missing-value`, `invalid-index`, `index-out-of-range`. The report comes from the same decision that skips the op, so the two cannot disagree; `DocReducer.applyAllWithReport()` is the same at the reducer level. Codes and messages are PHP's: `tests/doc-ops-parity.test.ts` now compares the PHP report on every parity case, so the test helper `scripts/php-diff.php` needs a PHP last-word with `reduceWithReport` (its `main`). `reduce()` is unchanged. The agent guide names the new method (new hash). **Consumer action:** none.
