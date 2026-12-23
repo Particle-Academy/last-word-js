@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-23
+
 ### Added
 
 - **`read(bytes, { maxRepeatedBytes })`** sets how much of the result may be repeats of what a .docx holds once: a header many sections show, a footnote marked twice, a chart drawn twice. It counts bytes of compact JSON, without image data; the default is 20,000,000. Anything but a whole number above 0 throws a `TypeError`. See *Security*. **Consumer action:** none; raise it if a very large document you trust reports `layout-not-preserved` or `chart`.
