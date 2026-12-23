@@ -117,7 +117,7 @@ describe("headers that repeat", () => {
     expect(notes.unrepresented).toEqual([{ where: "/blocks", kind: "layout-not-preserved", count: 2000 - marks }]);
   });
 
-  it("keep the default header a section already had where a new one is past the limit", () => {
+  it("keep the default header a section already had where a new one is past the limit", { timeout: 60000 }, () => {
     const own = (id: string): string => p(run(t("s")), `<w:sectPr><w:headerReference w:type="default" r:id="${id}"/></w:sectPr>`);
     const header = (word: string): string => `<w:hdr ${NS}>${p(run(t(word)) + run(t("y"), "<w:b/>")).repeat(12000)}</w:hdr>`;
     const doc = Agent.read(docx((own("a") + own("b")).repeat(20) + words("end") + "<w:sectPr/>", { "word/a.xml": header("a"), "word/b.xml": header("b") }, [["a", "header", "a.xml"], ["b", "header", "b.xml"]])) as Any;

@@ -198,6 +198,18 @@ const BAND_SLOTS = [
  */
 const LATER_PART_NUMBER = 5;
 
+/** Whether a text anywhere in a value holds `needle`; the bytes of an image are no text. */
+function mentions(value: unknown, needle: string): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const one: Any = stack.pop();
+    if (typeof one === "string" && one.includes(needle)) return true;
+    if (typeof one !== "object" || one === null) continue;
+    for (const key of Object.keys(one)) if (key !== "src" || one.type !== "image") stack.push(one[key]);
+  }
+  return false;
+}
+
 /** One kind's band parts by reference type: the relationship id of each. */
 type Slots = Partial<Record<BandType, string>>;
 
@@ -521,6 +533,8 @@ export class DocxWriter {
 
   /** Where a band was set and the text width it was drawn at => its part: one part per width, not per stretch. */
   private bandPartAt = new Map<string, string>();
+  /** Whether a band holds a `{section}` token, by the band: sections that inherit one share the object. */
+  private numbered = new WeakMap<object, boolean>();
 
   /** The empty part a kind's later stretches share. */
   private blankPart: Partial<Record<BandKind, string>> = {};
@@ -837,7 +851,7 @@ export class DocxWriter {
    * number. Mirrors PHP `bandPart()`.
    */
   private bandPart(k: number, kind: BandKind, n: number, type: BandType, raw: unknown, origin: string, hasDefault: boolean): string | null {
-    const at = `${origin}|${this.contentWidth}${String(JSON.stringify(raw)).includes("{section}") ? `|${k}` : ""}`;
+    const at = `${origin}|${this.contentWidth}${this.showsSection(raw) ? `|${k}` : ""}`;
     if (k > 0) {
       const known = this.bandPartAt.get(at);
       if (known !== undefined) return known;
@@ -861,6 +875,14 @@ export class DocxWriter {
     this.bands.push({ name, kind, xml });
     this.bandPartAt.set(at, name);
     return name;
+  }
+
+  /** Whether any text in a band has the `{section}` token. */
+  private showsSection(band: unknown): boolean {
+    if (typeof band !== "object" || band === null) return false;
+    let shows = this.numbered.get(band);
+    if (shows === undefined) this.numbered.set(band, (shows = mentions(band, "{section}")));
+    return shows;
   }
 
   /** The part a later stretch points at when it shows no band of this kind. */

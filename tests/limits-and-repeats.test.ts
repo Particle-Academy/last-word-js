@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Agent, DocxReader } from "../src";
 import { unzipSync, zipSync } from "../src/zip";
 import { NS, docx, p, run, t, words } from "./support/docx";
@@ -129,6 +129,47 @@ describe("images", () => {
     expect(Agent.validate(doc)).toEqual([]);
   });
 
+  it("tell two headers apart without their bytes being copied for each", () => {
+    // Every header is a part of its own; all but the last two hold the same words.
+    const heads = (n: number, media: Uint8Array[], pictureOf: (i: number) => number, textOf: (i: number) => string): Uint8Array => {
+      const parts: Record<string, string | Uint8Array> = {};
+      media.forEach((bytes, i) => (parts[`word/media/${i}.png`] = bytes));
+      const ids = Array.from({ length: n }, (_, i) => i);
+      for (const i of ids) {
+        parts[`word/h${i}.xml`] = hdr(p(picture) + words(textOf(i)));
+        parts[`word/_rels/h${i}.xml.rels`] = RELS(`media/${pictureOf(i)}.png`);
+      }
+      const body = ids.map((i) => section(`<w:headerReference w:type="default" r:id="h${i}"/>`)).join("");
+      return docx(`${body}${words("end")}<w:sectPr/>`, parts, ids.map((i): [string, string, string] => [`h${i}`, "header", `h${i}.xml`]));
+    };
+    const many = heads(20, [bigPng(1 * MB)], () => 0, (i) => `head ${i}`);
+    const stringify = vi.spyOn(JSON, "stringify");
+    let built = 0;
+    let doc: Any;
+    try {
+      doc = Agent.read(many);
+      built = stringify.mock.results.reduce((sum, r) => sum + (typeof r.value === "string" ? r.value.length : 0), 0);
+    } finally {
+      stringify.mockRestore();
+    }
+    expect(pages(doc).filter((page) => page.header !== undefined)).toHaveLength(20);
+    expect(built).toBeLessThan(MB);
+
+    // The same words: 0 and 1 are the same bytes in two files, 2 is another picture.
+    const media = [bigPng(1000, 1), bigPng(1000, 1), bigPng(1000, 2)];
+    const alike = Agent.read(heads(5, media, (i) => [0, 1, 2, 2, 0][i]!, () => "head")) as Any;
+    expect(pages(alike).map((page) => page.header?.blocks[0].src)).toEqual([url(media[0]!), undefined, url(media[2]!), undefined, url(media[0]!), undefined]);
+  });
+
+  it("may be shown 101 times by one header, whatever the bytes of all of them would come to", { timeout: 60000 }, () => {
+    const image = { type: "image", src: url(bigPng(4 * MB)), widthPx: 10, heightPx: 10 };
+    const doc = { page: { header: { blocks: Array.from({ length: 101 }, () => image) } }, blocks: [para("x")] };
+    expect(Agent.validate(doc)).toEqual([]);
+    const files = unzipSync(Agent.toBytes(doc));
+    expect(Object.keys(files).filter((name) => name.startsWith("word/media/"))).toEqual(["word/media/image1.png"]);
+    expect(new TextDecoder().decode(files["word/header1.xml"]!).split("<w:drawing>")).toHaveLength(102);
+  });
+
   it("are written once each, by the number of the first drawing that shows them", () => {
     const [a, b] = [{ type: "image", src: url(bigPng(200, 1)), widthPx: 9 }, { type: "image", src: url(bigPng(200, 2)), widthPx: 9 }];
     const spelt = { ...a, src: a.src.replace("base64,", "base64,\n") };
@@ -165,6 +206,29 @@ const PLACES: Record<string, { at: string; doc: (blocks: Any[]) => Any; of: (doc
     return at[0].runs[1].footnote.blocks;
   } },
 };
+
+describe("a header sections inherit", () => {
+  const breaks = (n: number): Any[] => Array.from({ length: n }, () => ({ type: "pageBreak", page: { margins: { left: 72 } } }));
+  const headers = (doc: Any): string[] => Object.keys(unzipSync(Agent.toBytes(doc))).filter((name) => name.startsWith("word/header"));
+
+  it("is looked through once, not once for each section", () => {
+    const looks = (n: number): number => {
+      let count = 0;
+      const run = { bold: true } as Any;
+      Object.defineProperty(run, "text", { enumerable: true, get: () => (count++, "Acme Ltd") });
+      expect(headers({ page: { header: { blocks: [{ type: "paragraph", runs: [run] }] } }, blocks: breaks(n) })).toHaveLength(1);
+      return count;
+    };
+    expect(looks(200)).toBe(looks(2));
+  });
+
+  it("is a part of its own for each when it shows the section's number, wherever in it that is", () => {
+    const table = (text: string): Any => ({ type: "table", rows: [{ cells: [{ blocks: [{ type: "quote", blocks: [para(text)] }] }] }] });
+    expect(headers({ page: { header: { left: "Part {section}" } }, blocks: breaks(3) })).toHaveLength(4);
+    expect(headers({ page: { header: { blocks: [para("x"), table("Part {section} of it")] } }, blocks: breaks(3) })).toHaveLength(4);
+    expect(headers({ page: { header: { blocks: [para("x"), table("Part {sectionpages}")] } }, blocks: breaks(3) })).toHaveLength(1);
+  });
+});
 
 describe("nesting", () => {
   const rich = { type: "paragraph", align: "center", borders: { top: { style: "double", width: 1 } }, runs: [{ text: "deep", bold: true, size: 9, link: "https://example.com/" }] };

@@ -47,6 +47,22 @@ describe("a second mark on a footnote that holds tracked changes", () => {
     expect(again.trackedChanges).toMatchObject({ insertions: 1, deletions: 2 });
   });
 
+  it("is the first that is kept: one in code is not, and takes nothing from it", () => {
+    const note = p(run(t("x")) + ins("new") + del("old"));
+    const code = (inner: string): string => p(run(t("let a")) + inner, '<w:pStyle w:val="CodeBlock"/>');
+    const tagged = (inner: string): string => `<w:sdt><w:sdtPr><w:tag w:val="lastword:code"/></w:sdtPr><w:sdtContent>${code(inner)}</w:sdtContent></w:sdt>`;
+    const first = p(run(t("a")) + MARK);
+    for (const [name, before] of [["style", code(MARK)], ["tagged", tagged(MARK)], ["twice", code(MARK + MARK) + words("between") + tagged(MARK)]] as const) {
+      const doc = sound(noted(before + first, note), name);
+      expect(doc.blocks[0], name).toEqual({ type: "code", text: "let a" });
+      expect(doc.blocks.at(-1).runs[1].footnote.blocks[0].runs.map((r: Any) => [r.text, Object.keys(r.revision ?? {})]), name).toEqual([["x", []], ["new", ["insert"]], ["old", ["delete"]]]);
+      expect(doc.unrepresented, name).toBeUndefined();
+    }
+    // After the one that keeps them, a mark in code changes nothing; with no other, the changes are counted.
+    expect(sound(noted(first + code(MARK), note)).unrepresented).toBeUndefined();
+    expect(sound(noted(code(MARK), note)).unrepresented).toEqual([{ where: "/blocks", kind: "tracked-change", count: 2 }]);
+  });
+
   it("has no footnote when nothing is left of it, and changes nothing where there are none", () => {
     const doc = sound(noted(body, p(del("old"))));
     expect(doc.blocks.map((b: Any) => b.runs.length)).toEqual([2, 1, 1]);
@@ -195,6 +211,10 @@ describe("a vertical tab or a form feed in text", () => {
     [`one ${VT}two${FF} three`, "one two three"],
     [`${VT}one${FF}`, "one"],
     [`one${SOH}two`, "onetwo"],
+    [`one${VT}${VT} two`, "one two"],
+    [`one ${FF}${VT}two`, "one two"],
+    [`${VT}${VT}one${FF}${FF}`, "one"],
+    [`one${VT}\ttwo`, "one\ttwo"],
   ];
 
   it("is a space between two words, and nothing anywhere else", () => {
@@ -207,5 +227,11 @@ describe("a vertical tab or a form feed in text", () => {
       }
       expect(Comments.cleanText(given), JSON.stringify(given)).toBe(want);
     }
+  });
+
+  it("is nothing at either end of a run", () => {
+    const runs = [{ text: `one${VT}` }, { text: "two", bold: true }, { text: `${FF}three` }, { text: ` ${VT}`, bold: true }, { text: `${FF}four` }];
+    const back = Agent.read(Agent.toBytes({ blocks: [{ type: "paragraph", runs }] })) as Any;
+    expect(back.blocks[0].runs.map((r: Any) => r.text)).toEqual(["one", "two", "three", " ", "four"]);
   });
 });

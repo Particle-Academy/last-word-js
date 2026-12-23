@@ -4,7 +4,9 @@ const FORBIDDEN = new RegExp(`[${range(0x00, 0x08)}${range(0x0e, 0x1f)}${range(0
 /** Two more of them, that separate what is either side: a vertical tab and a form feed. */
 const BREAKS = new RegExp(`[${range(0x0b, 0x0c)}]+`, "g");
 
-const BREAKS_IN_TEXT = new RegExp(`(?<=[^ \\t\\n\\r])[${range(0x0b, 0x0c)}]+(?=[^ \\t\\n\\r])`, "g");
+/** Not white space, and not one of the two. */
+const WORD = `[^ ${range(0x09, 0x0d)}]`;
+const BREAKS_IN_TEXT = new RegExp(`(?<=${WORD})[${range(0x0b, 0x0c)}]+(?=${WORD})`, "g");
 
 /** Text without what XML 1.0 forbids: a vertical tab or form feed between two words becomes a space, so they stay two. */
 export function xmlChars(s: string): string {

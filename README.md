@@ -186,12 +186,20 @@ validation error with `code: "image_unknown"`. A named image writes exactly what
 the same image as a data URL writes, and the PHP package does the same thing
 byte for byte.
 
-> **Where this engine differs from PHP.** Its reader does not yet return a
-> `{blocks}` header or footer's blocks. And it takes a template's styles and
-> theme only, never its header/footer section (`templateParts`, PHP 0.13.0), so
-> the PHP option `templateFirstPageOnly` (the house letterhead on page one only)
-> has nothing to act on: it is not in `WriteOptions`, and passing it changes
-> nothing.
+### Writing onto a letterhead
+
+`toBytes(doc, { template })` takes a .docx template's styles and theme.
+`templateParts` says which parts to take, any of `styles`, `headers`, `footers`
+and `page` (its size and margins); a header or footer is carried byte for byte,
+with its images and links. The document's own values win.
+`templateFirstPageOnly: true` keeps the letterhead on page one:
+
+```ts
+Agent.toBytes(doc, { template, templateParts: ["styles", "headers", "footers", "page"], templateFirstPageOnly: true });
+```
+
+`read()` returns a header or footer with a picture, a table or more than one
+line as `{ blocks: [...] }`, and a one-line one as its three slots.
 
 ## API
 
@@ -201,7 +209,8 @@ byte for byte.
 - `validateAndRepair(doc)` → `{ok, schema, errors}` (coerces strings to runs,
   clamps heading levels, drops unknown block types with the error retained)
 - `toBytes(doc)` → `Uint8Array` (universal, deterministic output)
-- `toBytes(doc, { template })` → render onto a house template's styles + theme
+- `toBytes(doc, { template, templateParts?, templateFirstPageOnly? })` → render onto a house template:
+  its styles and theme, and its headers, footers and page when asked for
 - `write(doc, path)` → `{path, bytes, blocks}` (Node only)
 - `read(bytes, { refuseTrackedChanges?, preserveTrackedChanges?, maxRepeatedBytes? })` / `fromBytes(...)` → `Doc` (universal; reads `.docx`,
   legacy `.doc`, `.odt` and `.rtf`, decided from the bytes; tolerates

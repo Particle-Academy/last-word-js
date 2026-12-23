@@ -197,6 +197,12 @@ interface SectionPlan {
   notes: UnrepresentedNote[];
 }
 
+/** A footnote once read, and what every mark after the one that shows it whole holds: null until one does. */
+interface FootnoteRead {
+  blocks: Block[];
+  repeat: { blocks: Block[]; changes: number } | null;
+}
+
 /** Where what a header or footer part could not keep is, until it is known which one it is shown as. */
 const BAND = "band";
 
@@ -234,7 +240,10 @@ export class DocxReader {
   private footnoteRels = new Map<string, RelInfo>();
 
   /** A footnote's blocks once read, by id: a footnote referenced twice is read once. */
-  private footnoteCache = new Map<string, { blocks: Block[]; repeat: { blocks: Block[]; changes: number } | null }>();
+  private footnoteCache = new Map<string, FootnoteRead>();
+
+  /** The footnote each mark's blocks are, and how many changes were accepted in them: for `codeText()`. */
+  private footnoteOf = new WeakMap<object, { note: FootnoteRead; changes: number }>();
 
   /** The document's review comments, or null without a comments part. */
   private comments: DocxComments | null = null;
@@ -249,9 +258,9 @@ export class DocxReader {
    */
   private inBand = false;
 
-  /** Bytes of the distinct images taken into header/footer blocks so far, against the media total cap, and which they are. */
+  /** Bytes of the distinct images taken into header/footer blocks so far, against the media total cap, and a number for each. */
   private bandMediaBytes = 0;
-  private bandImages = new Set<string>();
+  private bandImages = new Map<string, number>();
 
   /** A band part once read, by part: what it holds, null when that is nothing or it could not be read, and what it could not keep. */
   private bandCache = new Map<string, { band: Record<string, unknown> | null; notes: UnrepresentedNote[]; told: Set<string> }>();
@@ -343,7 +352,7 @@ export class DocxReader {
     this.tocScans = 0;
     this.inBand = false;
     this.bandMediaBytes = 0;
-    this.bandImages = new Set();
+    this.bandImages = new Map();
     this.bandCache = new Map();
     this.bandContents = new Map();
     this.bandIds = new WeakMap();
@@ -419,6 +428,8 @@ export class DocxReader {
   private keepRevisions(doc: Doc, root: XmlNode): void {
     const kept = Revisions.fromRead({ blocks: doc.blocks });
     doc.blocks = kept.doc.blocks;
+    // A footnote whose only marks are in code is not in the model, and neither are its changes.
+    for (const note of this.footnoteCache.values()) if (note.repeat === null) this.revisions.unkept += acceptedBlocks(note.blocks).changes;
     const unkept = kept.unkept + this.revisions.unkept + unkeptElements(root) + (this.footnotesRoot !== null ? unkeptElements(this.footnotesRoot) : 0);
     if (unkept > 0) this.unrepresented.push({ where: "/blocks", kind: "tracked-change", count: unkept });
     let inBands = 0;
@@ -506,11 +517,14 @@ export class DocxReader {
     }
   }
 
-  /** What tells two header or footer models apart: one number per distinct content. */
+  /** What tells two header or footer models apart: one number per distinct content. An image is in it as its number, never as its bytes. */
   private bandId(band: object): number {
     let id = this.bandIds.get(band);
     if (id === undefined) {
-      const json = JSON.stringify(band);
+      const pictures = this.bandImages;
+      const json = JSON.stringify(band, function (this: Any, key, one) {
+        return key === "src" && this.type === "image" ? pictures.get(one) : one;
+      });
       id = this.bandContents.get(json) ?? this.bandContents.size;
       this.bandContents.set(json, id);
       this.bandIds.set(band, id);
@@ -993,9 +1007,9 @@ export class DocxReader {
     if (note.repeat === null) {
       // The first mark keeps the note's tracked changes. Every other holds it with them
       // accepted, so writing the document back does not make each change twice.
-      const { blocks, counts } = Revisions.acceptBlocks(note.blocks);
-      const changes = counts.reduce((a, b) => a + b, 0);
-      note.repeat = { blocks: changes === 0 ? note.blocks : blocks.filter((block): block is Block => block !== null && !isEmptyParagraph(block)), changes };
+      const { blocks, changes } = acceptedBlocks(note.blocks);
+      note.repeat = { blocks: changes === 0 ? note.blocks : blocks.filter((block) => !isEmptyParagraph(block)), changes };
+      this.footnoteOf.set(note.blocks, { note, changes: 0 });
       return { text: "", footnote: { blocks: note.blocks } };
     }
     if (note.repeat.blocks.length === 0) return null;
@@ -1005,6 +1019,7 @@ export class DocxReader {
       return null;
     }
     this.revisions.unkept += note.repeat.changes;
+    this.footnoteOf.set(own, { note, changes: note.repeat.changes });
     return { text: "", footnote: { blocks: own } };
   }
 
@@ -1175,7 +1190,7 @@ export class DocxReader {
           codeBuf = [];
           codeLang = p.codeLanguage;
         }
-        const line = plainText(this.plainRuns(p));
+        const line = this.codeText(p);
         if (joined && codeBuf.length > 0) codeBuf[codeBuf.length - 1] += line;
         else codeBuf.push(line);
         continue;
@@ -1331,7 +1346,7 @@ export class DocxReader {
     const lines: string[] = [];
     for (const node of els(content, "p")) {
       const p = this.parseParagraph(node);
-      const line = plainText(this.plainRuns(p));
+      const line = this.codeText(p);
       if (joined) lines[lines.length - 1] += line;
       else lines.push(line);
       joined = p.revision?.delete !== undefined;
@@ -1340,9 +1355,17 @@ export class DocxReader {
     return [block as Block];
   }
 
-  /** A paragraph's runs for a place the model holds as plain text: every revision accepted there. */
-  private plainRuns(p: Paragraph): Run[] {
-    return this.preserving ? this.revisions.flatten(p.runs, p.revision) : p.runs;
+  /** A paragraph as a line of code: its text alone, every revision accepted. A footnote's mark is not in it, so the next mark is the one that shows the footnote whole. */
+  private codeText(p: Paragraph): string {
+    const runs = p.runs.map((run) => {
+      if (!isNoteRun(run)) return run;
+      const { footnote, ...mark } = run;
+      const shown = this.footnoteOf.get(footnote!.blocks);
+      if (shown?.note.blocks === footnote!.blocks) shown.note.repeat = null;
+      else this.revisions.unkept -= shown?.changes ?? 0;
+      return mark;
+    });
+    return plainText(this.preserving ? this.revisions.flatten(runs, p.revision) : runs);
   }
 
   /** A paragraph's own revision; in a read that accepts them, only that its mark is deleted. */
@@ -1954,7 +1977,7 @@ export class DocxReader {
       // Each distinct image once, however often it is shown, as validation counts them.
       if (this.bandMediaBytes + media.length > MEDIA_TOTAL_LIMIT) return [];
       this.bandMediaBytes += media.length;
-      this.bandImages.add(src);
+      this.bandImages.set(src, this.bandImages.size);
     }
 
     const block: Any = { type: "image", src };
@@ -2276,6 +2299,12 @@ function legacyBookmarkLanguage(p: XmlNode): string | null {
 }
 
 /** Concatenated visible text of a paragraph (tabs and soft breaks included). */
+/** Blocks with every tracked change accepted, and how many there were. */
+function acceptedBlocks(blocks: Block[]): { blocks: Block[]; changes: number } {
+  const { blocks: accepted, counts } = Revisions.acceptBlocks(blocks);
+  return { blocks: accepted.filter((block): block is Block => block !== null), changes: counts.reduce((a, b) => a + b, 0) };
+}
+
 function plainText(runs: Run[]): string {
   return runs.map((r) => r.text).join("");
 }
