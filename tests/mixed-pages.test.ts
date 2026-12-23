@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { Agent, Schema, unzipSync, zipSync } from "../src";
+import { blockSchema } from "./support/json-schema";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -63,7 +64,7 @@ describe("the vocabulary", () => {
   });
 
   it("declares page on the schema, without background", () => {
-    const page = (Schema.jsonSchema() as Any).definitions.block.properties.page;
+    const page = blockSchema("pageBreak").properties.page;
     expect(page.additionalProperties).toBe(false);
     expect(Object.keys(page.properties)).toEqual(expect.arrayContaining(["size", "orientation", "margins", "header", "footer", "firstHeader", "firstFooter", "evenHeader", "evenFooter"]));
     expect(page.properties.background).toBeUndefined();

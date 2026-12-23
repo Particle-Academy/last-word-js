@@ -87,9 +87,9 @@ describe("footnotes: schema and validation", () => {
   it("publishes a footnote on the run, holding blocks", () => {
     const schema = Agent.jsonSchema() as Any;
 
-    expect(schema.definitions.run.properties.footnote).toEqual({ $ref: "#/definitions/footnote" });
-    expect(schema.definitions.footnote.required).toEqual(["blocks"]);
-    expect(schema.definitions.footnote.properties.blocks.type).toBe("array");
+    expect(schema.$defs.run.properties.footnote).toEqual({ $ref: "#/$defs/footnote" });
+    expect(schema.$defs.footnote.required).toEqual(["blocks"]);
+    expect(schema.$defs.footnote.properties.blocks.type).toBe("array");
   });
 
   it("accepts a document with footnotes, including rich ones and ones in tables and lists", () => {

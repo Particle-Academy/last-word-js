@@ -1,0 +1,1834 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "LastWord Document",
+    "description": "A word-processing document: an optional title plus a flat list of blocks. Written to .docx by particle-academy/last-word.",
+    "type": "object",
+    "required": [
+        "blocks"
+    ],
+    "properties": {
+        "title": {
+            "type": "string",
+            "description": "The document title: docProps/core.xml dc:title, what Word shows in File > Info and what a {title} field in a header or footer shows. Not rendered in the body; write a heading for that."
+        },
+        "meta": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Document properties beyond the title (which is the top-level `title`).",
+            "properties": {
+                "author": {
+                    "type": "string",
+                    "description": "docProps/core.xml dc:creator: Word's Author property, and what an {author} field in a header or footer shows."
+                }
+            }
+        },
+        "blocks": {
+            "type": "array",
+            "items": {
+                "$ref": "#/$defs/block"
+            }
+        },
+        "page": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Section geometry. A one-page business document does not fit inside the default one-inch margins.",
+            "properties": {
+                "size": {
+                    "enum": [
+                        "letter",
+                        "legal",
+                        "a4"
+                    ]
+                },
+                "orientation": {
+                    "enum": [
+                        "portrait",
+                        "landscape"
+                    ]
+                },
+                "margins": {
+                    "$ref": "#/$defs/pageMargins"
+                },
+                "header": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "A running header on every page: a one-line band, or blocks (a letterhead with a logo). With a firstHeader, every page but the first; with an evenHeader, the odd pages."
+                },
+                "footer": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "A running footer on every page -- where a multi-page document carries its page numbers. With a firstFooter, every page but the first; with an evenFooter, the odd pages."
+                },
+                "firstHeader": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "The header of the FIRST page only, in place of header there (Word's \"Different first page\"): a letterhead on page one, a plainer header after. {\"blocks\": []} leaves page one with no header when header is set."
+                },
+                "firstFooter": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "The footer of the first page only, in place of footer there. Without it the footer is on the first page too. {\"blocks\": []} leaves page one with no footer when footer is set."
+                },
+                "evenHeader": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "The header of even pages (Word's \"Different odd and even pages\"); header is then the odd pages'. For a bound, two-sided document."
+                },
+                "evenFooter": {
+                    "oneOf": [
+                        {
+                            "$ref": "#/$defs/band"
+                        },
+                        {
+                            "$ref": "#/$defs/blocksBand"
+                        }
+                    ],
+                    "description": "The footer of even pages; footer is then the odd pages'. Without it the footer is on even pages too."
+                },
+                "background": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$",
+                    "description": "Page colour on every page, under everything else, e.g. \"#FDFAF3\". White (none) by default. Word shows it on screen and prints it only when \"Print background colors\" is on."
+                },
+                "border": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "A frame around every page, measured from the page edge, so it is the same whatever the page holds (a certificate border). e.g. {\"style\": \"double\", \"width\": 6, \"color\": \"#B08D57\", \"inset\": 18}. Margins are separate: keep them wider than inset + width so text clears the frame.",
+                    "properties": {
+                        "style": {
+                            "enum": [
+                                "single",
+                                "double",
+                                "dashed",
+                                "dotted",
+                                "none"
+                            ],
+                            "description": "single by default; double draws two rules with a gap, each a third of the width; none draws nothing."
+                        },
+                        "width": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "Points, the whole frame (both rules and the gap, for double). 0.5 by default. Word draws at most 12pt per rule."
+                        },
+                        "color": {
+                            "type": "string",
+                            "pattern": "^#[0-9A-Fa-f]{6}$",
+                            "description": "Black by default."
+                        },
+                        "inset": {
+                            "type": "number",
+                            "minimum": 0,
+                            "description": "Points from the page edge to the outside of the frame. 24 by default."
+                        }
+                    }
+                },
+                "columns": {
+                    "$ref": "#/$defs/columns"
+                }
+            }
+        },
+        "defaultFont": {
+            "type": "string",
+            "description": "Font every run inherits unless it names its own."
+        },
+        "defaultSize": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Size in points every run inherits unless it names its own."
+        },
+        "comments": {
+            "type": "array",
+            "maxItems": 10000,
+            "items": {
+                "$ref": "#/$defs/comment"
+            },
+            "description": "Word review comments. Each is anchored by the body runs that name its id in their \"comments\"."
+        }
+    },
+    "$defs": {
+        "run": {
+            "type": "object",
+            "required": [
+                "text"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "text": {
+                    "type": "string"
+                },
+                "bold": {
+                    "type": "boolean"
+                },
+                "italic": {
+                    "type": "boolean"
+                },
+                "underline": {
+                    "type": "boolean"
+                },
+                "strike": {
+                    "type": "boolean"
+                },
+                "code": {
+                    "type": "boolean"
+                },
+                "smallCaps": {
+                    "type": "boolean"
+                },
+                "link": {
+                    "type": "string",
+                    "description": "Hyperlink target URL, or \"#name\" to jump to the run in this document whose bookmark is \"name\"."
+                },
+                "bookmark": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_]{0,39}$",
+                    "description": "Names the place this run marks, so a link \"#name\" can jump to it: {\"text\": \"Results\", \"bookmark\": \"results\"} on a heading, and {\"text\": \"see Results\", \"link\": \"#results\"} elsewhere. A letter, then letters, digits or _, at most 40; unique in the document, ignoring case. A run with text \"\" marks a point. Body text only: not in a header, a footer or a footnote, and not on a footnote mark."
+                },
+                "field": {
+                    "type": "string",
+                    "pattern": "^\\{(?:page|pages|section|sectionpages|author|title|filename|(?:date|time)(?::[^{}\"\\\\]+)?)\\}$",
+                    "description": "A live Word field in body text, one token: {page}, {pages}, {section}, {sectionpages}, {author}, {title}, {filename}, {date}, {time}, or {date:FORMAT} / {time:FORMAT} with a Word picture such as {date:d MMMM yyyy}. text is the value shown until Word updates the field: {\"text\": \"1\", \"field\": \"{page}\"}. Braces in plain text stay literal. In a header or footer write the token in the text instead."
+                },
+                "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "highlight": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "size": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Font size in points. Half-points are exactly representable."
+                },
+                "font": {
+                    "type": "string",
+                    "description": "Font family name."
+                },
+                "letterSpacing": {
+                    "type": "number",
+                    "description": "Tracking in points; may be negative."
+                },
+                "footnote": {
+                    "$ref": "#/$defs/footnote"
+                },
+                "comments": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "uniqueItems": true,
+                    "maxItems": 32,
+                    "description": "Ids of the comments (top-level \"comments\") this run is part of the range of. Body text only."
+                },
+                "revision": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "A Word tracked change on this run. insert: typed with tracking on. delete: deleted, its text kept here (with insert: inserted, then deleted). moveFrom / moveTo: moved away from here / to here, paired by name, body text only. format: formatting changed, \"from\" is what it was. Not in a header or footer.",
+                    "properties": {
+                        "insert": {
+                            "$ref": "#/$defs/revisionEntry"
+                        },
+                        "delete": {
+                            "$ref": "#/$defs/revisionEntry"
+                        },
+                        "moveFrom": {
+                            "type": "object",
+                            "required": [
+                                "id",
+                                "author",
+                                "name"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                    "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                                },
+                                "author": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 255,
+                                    "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                                },
+                                "date": {
+                                    "type": "string",
+                                    "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                    "description": "Ties the move's source to its destination: the same name on a moveFrom and a moveTo."
+                                }
+                            }
+                        },
+                        "moveTo": {
+                            "type": "object",
+                            "required": [
+                                "id",
+                                "author",
+                                "name"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                    "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                                },
+                                "author": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 255,
+                                    "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                                },
+                                "date": {
+                                    "type": "string",
+                                    "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                                },
+                                "name": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                    "description": "Ties the move's source to its destination: the same name on a moveFrom and a moveTo."
+                                }
+                            }
+                        },
+                        "format": {
+                            "type": "object",
+                            "required": [
+                                "id",
+                                "author",
+                                "from"
+                            ],
+                            "additionalProperties": false,
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                    "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                                },
+                                "author": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 255,
+                                    "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                                },
+                                "date": {
+                                    "type": "string",
+                                    "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                                },
+                                "from": {
+                                    "type": "object",
+                                    "propertyNames": {
+                                        "enum": [
+                                            "bold",
+                                            "italic",
+                                            "underline",
+                                            "strike",
+                                            "code",
+                                            "smallCaps",
+                                            "color",
+                                            "highlight",
+                                            "size",
+                                            "font",
+                                            "letterSpacing"
+                                        ]
+                                    },
+                                    "description": "The run's formatting before the change, as run keys: {} for none, {\"italic\": true} for italic. Only the keys it had."
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "comment": {
+            "type": "object",
+            "required": [
+                "id",
+                "author",
+                "text"
+            ],
+            "additionalProperties": false,
+            "description": "A Word review comment. It is ABOUT the body runs whose \"comments\" list names its id: {\"text\": \"18%\", \"comments\": [\"c1\"]}. A range is those runs, consecutive in reading order; it may cross paragraphs and table cells, and comments may overlap. A run with text \"\" that names an id is a point. Body text only: not a header, footer or footnote.",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                    "description": "Unique in the document. read() names them c1, c2 ... in file order."
+                },
+                "author": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                },
+                "initials": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16,
+                    "description": "What Word shows in the margin, e.g. \"AR\". Same character rules as author."
+                },
+                "date": {
+                    "type": "string",
+                    "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                },
+                "text": {
+                    "type": "string",
+                    "maxLength": 32768,
+                    "description": "The comment. \"\\n\" starts a new paragraph, \"\\t\" is a tab."
+                },
+                "replyTo": {
+                    "type": "string",
+                    "description": "The id of the FIRST comment of the thread this replies to (Word threads are one level). A reply is anchored by its thread: no run names it."
+                },
+                "done": {
+                    "type": "boolean",
+                    "description": "Resolved in Word (\"Resolve thread\")."
+                }
+            }
+        },
+        "revisionEntry": {
+            "type": "object",
+            "required": [
+                "id",
+                "author"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                    "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                },
+                "author": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                },
+                "date": {
+                    "type": "string",
+                    "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                }
+            }
+        },
+        "listItem": {
+            "type": "object",
+            "required": [
+                "runs"
+            ],
+            "additionalProperties": false,
+            "properties": {
+                "runs": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/run"
+                    }
+                },
+                "children": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/$defs/listItem"
+                    }
+                },
+                "revision": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "A Word tracked change on the paragraph MARK. insert: a new paragraph. delete: joined to the next one when accepted.",
+                    "properties": {
+                        "insert": {
+                            "$ref": "#/$defs/revisionEntry"
+                        },
+                        "delete": {
+                            "$ref": "#/$defs/revisionEntry"
+                        }
+                    }
+                },
+                "align": {
+                    "enum": [
+                        "left",
+                        "center",
+                        "right",
+                        "justify"
+                    ]
+                },
+                "spaceBefore": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "spaceAfter": {
+                    "type": "number",
+                    "description": "Points. Zero is meaningful — the document default puts 8pt under every paragraph."
+                },
+                "lineHeight": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "A multiple of single spacing."
+                },
+                "indentLeft": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "indentRight": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "keepNext": {
+                    "type": "boolean",
+                    "description": "Keep on the same page as the block after it."
+                },
+                "shading": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                },
+                "borders": {
+                    "$ref": "#/$defs/boxBorders"
+                }
+            }
+        },
+        "border": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "One border edge. {\"style\":\"none\"} REMOVES a border — a zero width is not it.",
+            "properties": {
+                "style": {
+                    "enum": [
+                        "single",
+                        "double",
+                        "dashed",
+                        "dotted",
+                        "none"
+                    ]
+                },
+                "width": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Points. Defaults to 0.5 (a hairline)."
+                },
+                "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                }
+            }
+        },
+        "boxBorders": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Box edges. Anything omitted is left alone rather than reset.",
+            "properties": {
+                "top": {
+                    "$ref": "#/$defs/border"
+                },
+                "right": {
+                    "$ref": "#/$defs/border"
+                },
+                "bottom": {
+                    "$ref": "#/$defs/border"
+                },
+                "left": {
+                    "$ref": "#/$defs/border"
+                }
+            }
+        },
+        "tableBorders": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Table edges — the box, plus the two inside directions.",
+            "properties": {
+                "top": {
+                    "$ref": "#/$defs/border"
+                },
+                "right": {
+                    "$ref": "#/$defs/border"
+                },
+                "bottom": {
+                    "$ref": "#/$defs/border"
+                },
+                "left": {
+                    "$ref": "#/$defs/border"
+                },
+                "insideH": {
+                    "$ref": "#/$defs/border"
+                },
+                "insideV": {
+                    "$ref": "#/$defs/border"
+                }
+            }
+        },
+        "boxSides": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Box spacing in points. Anything omitted is left alone.",
+            "properties": {
+                "top": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "right": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "bottom": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "left": {
+                    "type": "number",
+                    "description": "Points."
+                }
+            }
+        },
+        "columns": {
+            "type": "object",
+            "required": [
+                "count"
+            ],
+            "additionalProperties": false,
+            "description": "Newspaper columns for the page, or for the stretch after a break: {\"count\": 2} is two equal columns half an inch apart; {\"count\": 3, \"space\": 12, \"separator\": true} three with a 12pt gap and a line between; {\"count\": 2, \"widths\": [312, 138], \"space\": 18} a main column and a sidebar. Text flows down each column and on to the next; a columnBreak block moves on early. Inherited by later breaks like every page key; {\"count\": 1} goes back to one column. Columns and gaps must fit the text width, and no column may be narrower than 18pt. Word: w:cols.",
+            "properties": {
+                "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 45,
+                    "description": "How many columns, 1 to 45. With 1, no other key."
+                },
+                "space": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Points between each pair of columns. 36 (half an inch) by default; 0 is allowed."
+                },
+                "separator": {
+                    "type": "boolean",
+                    "description": "A vertical line between the columns."
+                },
+                "widths": {
+                    "type": "array",
+                    "items": {
+                        "type": "number",
+                        "minimum": 18
+                    },
+                    "description": "Unequal columns: each width in points, one per column. Absent, the columns are equal."
+                },
+                "spaces": {
+                    "type": "array",
+                    "items": {
+                        "type": "number",
+                        "minimum": 0
+                    },
+                    "description": "With widths only, instead of space: the gap after each column but the last, count - 1 of them."
+                }
+            }
+        },
+        "pageMargins": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Page margins in points, 72 (one inch) each side by default, and the header and footer DISTANCES: how far the header sits from the top edge of the page and the footer from the bottom edge, 36 by default. Word moves the body down (or up) when a header (or footer) is taller than the margin leaves room for. Anything omitted is the default.",
+            "properties": {
+                "top": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "right": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "bottom": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "left": {
+                    "type": "number",
+                    "description": "Points."
+                },
+                "header": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Points from the top edge of the page to the top of the header. 36 by default."
+                },
+                "footer": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Points from the bottom edge of the page to the bottom of the footer. 36 by default."
+                }
+            }
+        },
+        "footnote": {
+            "type": "object",
+            "required": [
+                "blocks"
+            ],
+            "additionalProperties": false,
+            "description": "A footnote, carried by a run whose text is \"\" and which sits where the reference mark goes: {\"text\": \"\", \"footnote\": {\"blocks\": [{\"type\": \"paragraph\", \"runs\": [{\"text\": \"Audited figures, FY2026.\"}]}]}}. Word numbers the marks 1, 2, 3 in document order and sets each footnote at the foot of the page that holds its mark. The blocks are the body vocabulary less chart and pageBreak, with no footnote inside a footnote. Not in a header or footer.",
+            "properties": {
+                "blocks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/block"
+                            },
+                            {
+                                "not": {
+                                    "properties": {
+                                        "type": {
+                                            "enum": [
+                                                "chart",
+                                                "pageBreak",
+                                                "toc",
+                                                "columnBreak",
+                                                "shape"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "type"
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        "band": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "A running header or footer: one line with a left, a centre and a right slot, e.g. {\"left\": \"Q3 Board Memo | Confidential\", \"right\": \"Page {page} of {pages}\"}. 9pt grey unless size/color say otherwise.",
+            "properties": {
+                "left": {
+                    "type": "string",
+                    "description": "Text with live Word fields: {page} and {pages} (\"Page {page} of {pages}\"), {section}, {sectionpages}, {author} (meta.author), {title} (the document title), {filename}, {date} and {time} in the reader's locale, or {date:FORMAT} / {time:FORMAT} with a Word picture such as {date:d MMMM yyyy} or {time:HH:mm}. Anything else in braces is literal text."
+                },
+                "center": {
+                    "type": "string",
+                    "description": "Text with live Word fields: {page} and {pages} (\"Page {page} of {pages}\"), {section}, {sectionpages}, {author} (meta.author), {title} (the document title), {filename}, {date} and {time} in the reader's locale, or {date:FORMAT} / {time:FORMAT} with a Word picture such as {date:d MMMM yyyy} or {time:HH:mm}. Anything else in braces is literal text."
+                },
+                "right": {
+                    "type": "string",
+                    "description": "Text with live Word fields: {page} and {pages} (\"Page {page} of {pages}\"), {section}, {sectionpages}, {author} (meta.author), {title} (the document title), {filename}, {date} and {time} in the reader's locale, or {date:FORMAT} / {time:FORMAT} with a Word picture such as {date:d MMMM yyyy} or {time:HH:mm}. Anything else in braces is literal text."
+                },
+                "size": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Points; 9 by default."
+                },
+                "color": {
+                    "type": "string",
+                    "pattern": "^#[0-9A-Fa-f]{6}$",
+                    "description": "Text colour; #6B7280 by default."
+                }
+            }
+        },
+        "blocksBand": {
+            "type": "object",
+            "required": [
+                "blocks"
+            ],
+            "additionalProperties": false,
+            "description": "A running header or footer that holds blocks -- the body's own vocabulary less chart and pageBreak (at any depth) -- for what one line cannot: a logo, an address over several lines, a table. e.g. {\"blocks\": [{\"type\": \"image\", \"src\": \"data:image/png;base64,...\", \"widthPx\": 140}, {\"type\": \"paragraph\", \"align\": \"right\", \"runs\": [{\"text\": \"Acme Ltd, 1 Example Street\", \"size\": 9}]}]}. In run text the field tokens are live fields, as in a band ({page}, {pages}, {date:yyyy-MM-dd} ...). Never mixed with left/center/right/size/color. Images: PNG or JPEG data URLs whose bytes match, each at most 16 MiB, at most 32 MiB across the header and footer.",
+            "properties": {
+                "blocks": {
+                    "type": "array",
+                    "items": {
+                        "allOf": [
+                            {
+                                "$ref": "#/$defs/block"
+                            },
+                            {
+                                "not": {
+                                    "properties": {
+                                        "type": {
+                                            "enum": [
+                                                "chart",
+                                                "pageBreak",
+                                                "toc",
+                                                "columnBreak",
+                                                "shape"
+                                            ]
+                                        }
+                                    },
+                                    "required": [
+                                        "type"
+                                    ]
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        },
+        "block": {
+            "oneOf": [
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "level",
+                        "runs"
+                    ],
+                    "description": "A heading is a paragraph and takes the same properties, so a section label can be spaced and aligned without being demoted to a bold paragraph.",
+                    "properties": {
+                        "type": {
+                            "const": "heading"
+                        },
+                        "level": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 6
+                        },
+                        "runs": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/run"
+                            }
+                        },
+                        "revision": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "A Word tracked change on the paragraph MARK. insert: a new paragraph. delete: joined to the next one when accepted. format: paragraph properties changed, \"from\" is what they were.",
+                            "properties": {
+                                "insert": {
+                                    "$ref": "#/$defs/revisionEntry"
+                                },
+                                "delete": {
+                                    "$ref": "#/$defs/revisionEntry"
+                                },
+                                "format": {
+                                    "type": "object",
+                                    "required": [
+                                        "id",
+                                        "author",
+                                        "from"
+                                    ],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "id": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                            "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                                        },
+                                        "author": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 255,
+                                            "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                                        },
+                                        "date": {
+                                            "type": "string",
+                                            "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                                        },
+                                        "from": {
+                                            "type": "object",
+                                            "propertyNames": {
+                                                "enum": [
+                                                    "align",
+                                                    "spaceBefore",
+                                                    "spaceAfter",
+                                                    "lineHeight",
+                                                    "indentLeft",
+                                                    "indentRight",
+                                                    "keepNext",
+                                                    "shading",
+                                                    "borders"
+                                                ]
+                                            },
+                                            "description": "The paragraph's properties before the change: {} for none."
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "align": {
+                            "enum": [
+                                "left",
+                                "center",
+                                "right",
+                                "justify"
+                            ]
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "description": "Points. Zero is meaningful — the document default puts 8pt under every paragraph."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "A multiple of single spacing."
+                        },
+                        "indentLeft": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "indentRight": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "keepNext": {
+                            "type": "boolean",
+                            "description": "Keep on the same page as the block after it."
+                        },
+                        "shading": {
+                            "type": "string",
+                            "pattern": "^#[0-9A-Fa-f]{6}$"
+                        },
+                        "borders": {
+                            "$ref": "#/$defs/boxBorders"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "runs"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "paragraph"
+                        },
+                        "runs": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/run"
+                            }
+                        },
+                        "revision": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "A Word tracked change on the paragraph MARK. insert: a new paragraph. delete: joined to the next one when accepted. format: paragraph properties changed, \"from\" is what they were.",
+                            "properties": {
+                                "insert": {
+                                    "$ref": "#/$defs/revisionEntry"
+                                },
+                                "delete": {
+                                    "$ref": "#/$defs/revisionEntry"
+                                },
+                                "format": {
+                                    "type": "object",
+                                    "required": [
+                                        "id",
+                                        "author",
+                                        "from"
+                                    ],
+                                    "additionalProperties": false,
+                                    "properties": {
+                                        "id": {
+                                            "type": "string",
+                                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                                            "description": "Unique in the document; runs that carry the same id are one revision. read() names them r1, r2 ... in reading order."
+                                        },
+                                        "author": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 255,
+                                            "description": "Display name. No control or bidi characters and no leading or trailing space. A label, never an identity."
+                                        },
+                                        "date": {
+                                            "type": "string",
+                                            "description": "ISO 8601 date-time, e.g. \"2026-11-21T09:30:00Z\". Omit it for none: the writer never adds a timestamp of its own."
+                                        },
+                                        "from": {
+                                            "type": "object",
+                                            "propertyNames": {
+                                                "enum": [
+                                                    "align",
+                                                    "spaceBefore",
+                                                    "spaceAfter",
+                                                    "lineHeight",
+                                                    "indentLeft",
+                                                    "indentRight",
+                                                    "keepNext",
+                                                    "shading",
+                                                    "borders"
+                                                ]
+                                            },
+                                            "description": "The paragraph's properties before the change: {} for none."
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        "align": {
+                            "enum": [
+                                "left",
+                                "center",
+                                "right",
+                                "justify"
+                            ]
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "description": "Points. Zero is meaningful — the document default puts 8pt under every paragraph."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "A multiple of single spacing."
+                        },
+                        "indentLeft": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "indentRight": {
+                            "type": "number",
+                            "description": "Points."
+                        },
+                        "keepNext": {
+                            "type": "boolean",
+                            "description": "Keep on the same page as the block after it."
+                        },
+                        "shading": {
+                            "type": "string",
+                            "pattern": "^#[0-9A-Fa-f]{6}$"
+                        },
+                        "borders": {
+                            "$ref": "#/$defs/boxBorders"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "items"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "list"
+                        },
+                        "ordered": {
+                            "type": "boolean"
+                        },
+                        "items": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/listItem"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "rows"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "table"
+                        },
+                        "widths": {
+                            "type": "array",
+                            "items": {
+                                "type": "number",
+                                "minimum": 0
+                            },
+                            "description": "Relative column weights — [30,40,30] and [3,4,3] are the same table. Also fixes the layout so Word honours them."
+                        },
+                        "width": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "maximum": 100,
+                            "description": "Table width as a percentage of the text column."
+                        },
+                        "align": {
+                            "enum": [
+                                "left",
+                                "center",
+                                "right"
+                            ]
+                        },
+                        "borders": {
+                            "$ref": "#/$defs/tableBorders"
+                        },
+                        "cellPadding": {
+                            "$ref": "#/$defs/boxSides"
+                        },
+                        "rows": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": [
+                                    "cells"
+                                ],
+                                "properties": {
+                                    "header": {
+                                        "type": "boolean"
+                                    },
+                                    "cells": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "object",
+                                            "required": [
+                                                "blocks"
+                                            ],
+                                            "properties": {
+                                                "blocks": {
+                                                    "type": "array",
+                                                    "items": {
+                                                        "$ref": "#/$defs/block"
+                                                    }
+                                                },
+                                                "shading": {
+                                                    "type": "string",
+                                                    "pattern": "^#[0-9A-Fa-f]{6}$"
+                                                },
+                                                "borders": {
+                                                    "$ref": "#/$defs/boxBorders"
+                                                },
+                                                "padding": {
+                                                    "$ref": "#/$defs/boxSides"
+                                                },
+                                                "valign": {
+                                                    "enum": [
+                                                        "top",
+                                                        "center",
+                                                        "bottom"
+                                                    ]
+                                                },
+                                                "colSpan": {
+                                                    "type": "integer",
+                                                    "minimum": 1,
+                                                    "maximum": 1000
+                                                },
+                                                "rowSpan": {
+                                                    "type": "integer",
+                                                    "minimum": 1,
+                                                    "description": "Written HTML-style: the cell appears ONCE, and the rows it covers list only their own remaining cells."
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "text"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "code"
+                        },
+                        "language": {
+                            "type": "string"
+                        },
+                        "text": {
+                            "type": "string"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "blocks"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "quote"
+                        },
+                        "blocks": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/$defs/block"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "src"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "image"
+                        },
+                        "src": {
+                            "type": "string",
+                            "pattern": "^data:image/(png|jpe?g);base64,",
+                            "description": "PNG or JPEG data URL."
+                        },
+                        "widthPx": {
+                            "type": "number",
+                            "exclusiveMinimum": 0
+                        },
+                        "heightPx": {
+                            "type": "number",
+                            "exclusiveMinimum": 0
+                        },
+                        "alt": {
+                            "type": "string"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "option"
+                    ],
+                    "description": "A native Word chart -- editable in Word, with its numbers in an embedded workbook (\"Edit Data\") -- drawn from an Apache ECharts option: the same `option` a dark-slide chart element takes, so a chart moves between a deck and a report unchanged. Kinds: column (bar series over a category xAxis), horizontal bar (bar series over a category yAxis), line, pie. Put a caption paragraph above it, as for a table.",
+                    "properties": {
+                        "type": {
+                            "const": "chart"
+                        },
+                        "option": {
+                            "type": "object",
+                            "required": [
+                                "series"
+                            ],
+                            "description": "An Apache ECharts option. Column chart: {\"xAxis\": {\"type\": \"category\", \"data\": [\"Q1\", \"Q2\"]}, \"yAxis\": {\"type\": \"value\"}, \"series\": [{\"type\": \"bar\", \"name\": \"Revenue\", \"data\": [120, 135]}]}. Swap the two axes for horizontal bars. Pie: {\"series\": [{\"type\": \"pie\", \"data\": [{\"name\": \"Payroll\", \"value\": 61}, {\"name\": \"Cloud\", \"value\": 22}]}]}.",
+                            "properties": {
+                                "series": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "description": "The data to plot, every series of one type; a pie takes exactly one.",
+                                    "items": {
+                                        "type": "object",
+                                        "required": [
+                                            "data"
+                                        ],
+                                        "properties": {
+                                            "type": {
+                                                "type": "string",
+                                                "enum": [
+                                                    "bar",
+                                                    "line",
+                                                    "pie"
+                                                ],
+                                                "description": "The chart kind, bar when absent. A bar series draws columns over a category xAxis and horizontal bars over a category yAxis. scatter, radar, gauge and other ECharts types are not supported in a document."
+                                            },
+                                            "name": {
+                                                "type": "string",
+                                                "description": "The series name, shown in the legend and the workbook header."
+                                            },
+                                            "data": {
+                                                "type": "array",
+                                                "description": "The points, one per category: a number, or {\"value\": number}; for a pie, {\"name\": string, \"value\": number}, whose names become the labels. Colour ONE point to make the finding stand out: {\"value\": 90.7, \"itemStyle\": {\"color\": \"#DC2626\"}}."
+                                            },
+                                            "itemStyle": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "color": {
+                                                        "type": "string",
+                                                        "pattern": "^#[0-9A-Fa-f]{6}$"
+                                                    }
+                                                },
+                                                "description": "The series' own colour: {\"color\": \"#1F3A5F\"}. A muted series with one highlighted point reads faster than a rainbow."
+                                            },
+                                            "label": {
+                                                "type": "object",
+                                                "properties": {
+                                                    "show": {
+                                                        "type": "boolean"
+                                                    }
+                                                },
+                                                "description": "Data labels: {\"show\": true} draws each value on the chart, in numberFormat."
+                                            },
+                                            "smooth": {
+                                                "type": "boolean",
+                                                "description": "A smoothed line (line series)."
+                                            },
+                                            "stack": {
+                                                "type": "string",
+                                                "description": "Any name stacks the bar series that carry one."
+                                            }
+                                        }
+                                    }
+                                },
+                                "xAxis": {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": {
+                                            "enum": [
+                                                "category",
+                                                "value"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": [
+                                                    "string",
+                                                    "number"
+                                                ]
+                                            },
+                                            "description": "The category labels, on the category axis."
+                                        },
+                                        "name": {
+                                            "type": "string",
+                                            "description": "The axis title."
+                                        }
+                                    }
+                                },
+                                "yAxis": {
+                                    "type": "object",
+                                    "properties": {
+                                        "type": {
+                                            "enum": [
+                                                "category",
+                                                "value"
+                                            ]
+                                        },
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "type": [
+                                                    "string",
+                                                    "number"
+                                                ]
+                                            },
+                                            "description": "The category labels, on the category axis."
+                                        },
+                                        "name": {
+                                            "type": "string",
+                                            "description": "The axis title."
+                                        }
+                                    }
+                                },
+                                "title": {
+                                    "type": "object",
+                                    "properties": {
+                                        "text": {
+                                            "type": "string"
+                                        }
+                                    },
+                                    "description": "The chart title, {\"text\": \"...\"}. A report usually captions the chart in a paragraph instead."
+                                },
+                                "legend": {
+                                    "type": "object",
+                                    "properties": {
+                                        "show": {
+                                            "type": "boolean"
+                                        }
+                                    },
+                                    "description": "A legend below the chart, drawn when present and show is not false. A single series rarely needs one."
+                                },
+                                "color": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string",
+                                        "pattern": "^#[0-9A-Fa-f]{6}$"
+                                    },
+                                    "description": "The palette series (or pie slices) take in turn. Absent, Office's default accents."
+                                }
+                            }
+                        },
+                        "widthPx": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "Width in px at 96 dpi; capped at the text column."
+                        },
+                        "heightPx": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "description": "Height in px at 96 dpi. Absent, 0.6 of the width."
+                        },
+                        "width": {
+                            "type": "number",
+                            "exclusiveMinimum": 0,
+                            "maximum": 100,
+                            "description": "Width as a percentage of the text column, used when widthPx is absent. Absent both, the chart spans the column."
+                        },
+                        "numberFormat": {
+                            "type": "string",
+                            "description": "An Excel number format for the values, on the value axis, the data labels and the workbook: \"#,##0\", \"0.0%\", \"$#,##0.00\". Absent, General."
+                        },
+                        "alt": {
+                            "type": "string",
+                            "description": "Alternative text: what the chart shows, for a screen reader."
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "pageBreak"
+                        },
+                        "page": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "Change the page from here on: {\"type\": \"pageBreak\", \"page\": {\"orientation\": \"landscape\", \"margins\": {\"left\": 28.8, \"right\": 28.8}}}. Pages after the break keep every setting until another break names a change; portrait does not come back by itself. margins merge side by side, every other key is replaced whole. firstHeader and firstFooter are never inherited: here they mean the first page after this break. {} starts a new stretch with nothing changed. Only on a top-level break, not one in a quote or a table cell. Word: a section break.",
+                            "properties": {
+                                "start": {
+                                    "enum": [
+                                        "nextPage",
+                                        "continuous"
+                                    ],
+                                    "description": "How the stretch after this break starts. nextPage (the default) starts a new page. continuous carries on down the same page, so the columns can change there: {\"type\": \"pageBreak\", \"page\": {\"start\": \"continuous\", \"columns\": {\"count\": 3}}} under a one-column masthead. A continuous break changes only columns; anything else needs a new page. start is never inherited. Word: w:type."
+                                },
+                                "size": {
+                                    "enum": [
+                                        "letter",
+                                        "legal",
+                                        "a4"
+                                    ]
+                                },
+                                "orientation": {
+                                    "enum": [
+                                        "portrait",
+                                        "landscape"
+                                    ]
+                                },
+                                "margins": {
+                                    "$ref": "#/$defs/pageMargins"
+                                },
+                                "header": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "A running header on every page: a one-line band, or blocks (a letterhead with a logo). With a firstHeader, every page but the first; with an evenHeader, the odd pages."
+                                },
+                                "footer": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "A running footer on every page -- where a multi-page document carries its page numbers. With a firstFooter, every page but the first; with an evenFooter, the odd pages."
+                                },
+                                "firstHeader": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "The header of the FIRST page only, in place of header there (Word's \"Different first page\"): a letterhead on page one, a plainer header after. {\"blocks\": []} leaves page one with no header when header is set."
+                                },
+                                "firstFooter": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "The footer of the first page only, in place of footer there. Without it the footer is on the first page too. {\"blocks\": []} leaves page one with no footer when footer is set."
+                                },
+                                "evenHeader": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "The header of even pages (Word's \"Different odd and even pages\"); header is then the odd pages'. For a bound, two-sided document."
+                                },
+                                "evenFooter": {
+                                    "oneOf": [
+                                        {
+                                            "$ref": "#/$defs/band"
+                                        },
+                                        {
+                                            "$ref": "#/$defs/blocksBand"
+                                        }
+                                    ],
+                                    "description": "The footer of even pages; footer is then the odd pages'. Without it the footer is on even pages too."
+                                },
+                                "border": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "description": "A frame around every page, measured from the page edge, so it is the same whatever the page holds (a certificate border). e.g. {\"style\": \"double\", \"width\": 6, \"color\": \"#B08D57\", \"inset\": 18}. Margins are separate: keep them wider than inset + width so text clears the frame.",
+                                    "properties": {
+                                        "style": {
+                                            "enum": [
+                                                "single",
+                                                "double",
+                                                "dashed",
+                                                "dotted",
+                                                "none"
+                                            ],
+                                            "description": "single by default; double draws two rules with a gap, each a third of the width; none draws nothing."
+                                        },
+                                        "width": {
+                                            "type": "number",
+                                            "exclusiveMinimum": 0,
+                                            "description": "Points, the whole frame (both rules and the gap, for double). 0.5 by default. Word draws at most 12pt per rule."
+                                        },
+                                        "color": {
+                                            "type": "string",
+                                            "pattern": "^#[0-9A-Fa-f]{6}$",
+                                            "description": "Black by default."
+                                        },
+                                        "inset": {
+                                            "type": "number",
+                                            "minimum": 0,
+                                            "description": "Points from the page edge to the outside of the frame. 24 by default."
+                                        }
+                                    }
+                                },
+                                "columns": {
+                                    "$ref": "#/$defs/columns"
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type"
+                    ],
+                    "properties": {
+                        "type": {
+                            "const": "hr"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type"
+                    ],
+                    "description": "Ends the current text column: what follows starts at the top of the next one (Word: w:br w:type=\"column\"). Only at the top level of the body, in a stretch whose page has columns of 2 or more.",
+                    "properties": {
+                        "type": {
+                            "const": "columnBreak"
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type"
+                    ],
+                    "description": "A table of contents: Word lists the document's headings here, each linked to its heading, and updates it, page numbers included, when the file opens. Put a \"Contents\" heading or paragraph above it. Top level of the body only, at most 10.",
+                    "properties": {
+                        "type": {
+                            "const": "toc"
+                        },
+                        "levels": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 6,
+                            "description": "The deepest heading level listed: 3 lists headings 1 to 3. 3 by default."
+                        }
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": [
+                        "type",
+                        "widthPx",
+                        "heightPx"
+                    ],
+                    "description": "A shape, or a text box when it has blocks: a callout, a sidebar, a pull quote, a boxed note, an arrow, a rule. Inline by default, like an image; give it an anchor to float it beside the text. Body only (not in a header, footer or footnote) and never inside another text box; at most 1000 in a document. Word: a drawing shape (wps:wsp), its text in w:txbxContent.",
+                    "properties": {
+                        "type": {
+                            "const": "shape"
+                        },
+                        "geometry": {
+                            "enum": [
+                                "rect",
+                                "roundRect",
+                                "ellipse",
+                                "triangle",
+                                "rtTriangle",
+                                "diamond",
+                                "parallelogram",
+                                "trapezoid",
+                                "pentagon",
+                                "hexagon",
+                                "octagon",
+                                "plus",
+                                "star5",
+                                "heart",
+                                "cloud",
+                                "can",
+                                "cube",
+                                "plaque",
+                                "snip1Rect",
+                                "round1Rect",
+                                "line",
+                                "straightConnector1",
+                                "rightArrow",
+                                "leftArrow",
+                                "upArrow",
+                                "downArrow",
+                                "leftRightArrow",
+                                "upDownArrow",
+                                "chevron",
+                                "homePlate",
+                                "wedgeRectCallout",
+                                "wedgeRoundRectCallout",
+                                "wedgeEllipseCallout",
+                                "cloudCallout",
+                                "flowChartProcess",
+                                "flowChartDecision",
+                                "flowChartTerminator",
+                                "flowChartDocument",
+                                "flowChartAlternateProcess",
+                                "flowChartInputOutput"
+                            ],
+                            "description": "The outline drawn: rect by default. line and straightConnector1 are strokes: one dimension may be 0 and they hold no blocks; set flipV for a line that rises left to right."
+                        },
+                        "widthPx": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 2112,
+                            "description": "Width in px at 96 dpi (96 = one inch)."
+                        },
+                        "heightPx": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 2112,
+                            "description": "Height in px at 96 dpi. 0 only for a line."
+                        },
+                        "fill": {
+                            "type": "string",
+                            "pattern": "^#[0-9A-Fa-f]{6}$",
+                            "description": "Fill colour. Absent, no fill: the page shows through."
+                        },
+                        "outline": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "description": "The outline. Absent, 0.75pt solid black. {\"style\": \"none\"} removes it.",
+                            "properties": {
+                                "color": {
+                                    "type": "string",
+                                    "pattern": "^#[0-9A-Fa-f]{6}$",
+                                    "description": "Black by default."
+                                },
+                                "width": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0,
+                                    "maximum": 100,
+                                    "description": "Points; 0.75 by default."
+                                },
+                                "style": {
+                                    "enum": [
+                                        "solid",
+                                        "dashed",
+                                        "dotted",
+                                        "none"
+                                    ]
+                                },
+                                "headEnd": {
+                                    "enum": [
+                                        "none",
+                                        "triangle",
+                                        "stealth",
+                                        "diamond",
+                                        "oval",
+                                        "arrow"
+                                    ],
+                                    "description": "Arrowhead where the line starts."
+                                },
+                                "tailEnd": {
+                                    "enum": [
+                                        "none",
+                                        "triangle",
+                                        "stealth",
+                                        "diamond",
+                                        "oval",
+                                        "arrow"
+                                    ],
+                                    "description": "Arrowhead where the line ends."
+                                }
+                            }
+                        },
+                        "flipH": {
+                            "type": "boolean",
+                            "description": "Mirror left to right."
+                        },
+                        "flipV": {
+                            "type": "boolean",
+                            "description": "Mirror top to bottom."
+                        },
+                        "anchor": {
+                            "$ref": "#/$defs/anchor"
+                        },
+                        "verticalAlign": {
+                            "enum": [
+                                "top",
+                                "middle",
+                                "bottom"
+                            ],
+                            "description": "Where a text box's text sits: top by default."
+                        },
+                        "alt": {
+                            "type": "string",
+                            "description": "Alternative text, for a screen reader."
+                        },
+                        "blocks": {
+                            "type": "array",
+                            "description": "The text box's content: the body's blocks less chart, pageBreak, toc, columnBreak and shape. Runs carry no footnote, bookmark or revision. At most 500 blocks and 32768 characters.",
+                            "items": {
+                                "allOf": [
+                                    {
+                                        "$ref": "#/$defs/block"
+                                    },
+                                    {
+                                        "not": {
+                                            "properties": {
+                                                "type": {
+                                                    "enum": [
+                                                        "chart",
+                                                        "pageBreak",
+                                                        "toc",
+                                                        "columnBreak",
+                                                        "shape"
+                                                    ]
+                                                }
+                                            },
+                                            "required": [
+                                                "type"
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        },
+        "anchor": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Float the drawing instead of setting it in the line of text: where it sits and how text flows round it. e.g. {\"horizontal\": {\"relativeTo\": \"margin\", \"align\": \"right\"}, \"vertical\": {\"relativeTo\": \"paragraph\", \"offset\": 0}, \"wrap\": \"square\"}. Offsets are points; the drawing's size is its own widthPx / heightPx. Absent, the drawing is inline and moves with the text. Word: wp:anchor.",
+            "properties": {
+                "horizontal": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Measured from relativeTo's top-left corner: offset in points (negative goes left or up), or align. Never both. Absent, {\"relativeTo\": \"column\", \"offset\": 0}.",
+                    "properties": {
+                        "relativeTo": {
+                            "enum": [
+                                "page",
+                                "margin",
+                                "column",
+                                "character"
+                            ]
+                        },
+                        "offset": {
+                            "type": "number",
+                            "minimum": -1584,
+                            "maximum": 1584,
+                            "description": "Points. 0 by default."
+                        },
+                        "align": {
+                            "enum": [
+                                "left",
+                                "center",
+                                "right",
+                                "inside",
+                                "outside"
+                            ]
+                        }
+                    }
+                },
+                "vertical": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Measured from relativeTo's top-left corner: offset in points (negative goes left or up), or align. Never both. Absent, {\"relativeTo\": \"paragraph\", \"offset\": 0}. align needs relativeTo page, margin, line: Word aligns nothing to a paragraph.",
+                    "properties": {
+                        "relativeTo": {
+                            "enum": [
+                                "page",
+                                "margin",
+                                "paragraph",
+                                "line"
+                            ]
+                        },
+                        "offset": {
+                            "type": "number",
+                            "minimum": -1584,
+                            "maximum": 1584,
+                            "description": "Points. 0 by default."
+                        },
+                        "align": {
+                            "enum": [
+                                "top",
+                                "center",
+                                "bottom",
+                                "inside",
+                                "outside"
+                            ]
+                        }
+                    }
+                },
+                "wrap": {
+                    "enum": [
+                        "square",
+                        "tight",
+                        "through",
+                        "topAndBottom",
+                        "behind",
+                        "inFront"
+                    ],
+                    "description": "How text flows round it: square (the default), tight, through, topAndBottom (text above and below only), or none at all, the drawing behind the text or inFront of it."
+                },
+                "allowOverlap": {
+                    "type": "boolean",
+                    "description": "Whether other floating drawings may overlap this one. true by default."
+                }
+            }
+        }
+    }
+}

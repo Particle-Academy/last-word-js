@@ -19,13 +19,17 @@ declare(strict_types=1);
  * {"hunks": DocDiff::hunks(a, b)}, which pins the alignment and its tie-break
  * directly. A case that throws answers {"error": ...}.
  *
- * Whole-engine cases, for the features tests/feature-parity.test.ts compares:
+ * Whole-engine cases, for tests/support/php-engine.ts:
  *   {"validate": doc}            -> {"errors": Agent::validate(), "repair": Agent::validateAndRepair()}
  *   {"write": doc, "options"?}   -> {"bytes": base64 of Agent::toBytes()}; options.template is base64
  *   {"read": base64, "options"?} -> {"read": Agent::read()}
  *   {"say": doc}                 -> {"describe": ..., "markdown": ...}
  *
  *   php php-diff.php --op-schema     -> Agent::opSchema()
+ *   php php-diff.php --json-schema   -> Agent::jsonSchema() without the `portable` input
+ *                                       node, which this port does not read. It IS
+ *                                       src/schema/document-schema.json: regenerate that
+ *                                       file with this command, never by hand.
  *
  * `LAST_WORD_PHP_SRC` is checked before the sibling checkout, as in
  * php-tobytes.php: a hard-coded sibling path alone resolves only inside the .agi
@@ -57,6 +61,21 @@ $flags = JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR;
 
 if (($argv[1] ?? null) === '--op-schema') {
     echo json_encode(\LastWord\Agent::opSchema(), $flags);
+    exit(0);
+}
+
+if (($argv[1] ?? null) === '--json-schema') {
+    $schema = \LastWord\Agent::jsonSchema();
+    foreach (['portable', 'portableRun', 'portableListItem', 'blockOrPortable'] as $name) {
+        unset($schema['$defs'][$name]);
+    }
+    // "A block, or a portable node" is a block here.
+    $text = str_replace('"#/$defs/blockOrPortable"', '"#/$defs/block"', json_encode($schema, $flags | JSON_PRETTY_PRINT));
+    if (stripos($text, 'portable') !== false) {
+        fwrite(STDERR, "The PHP schema names portable somewhere this script does not know about.\n");
+        exit(4);
+    }
+    echo $text, "\n";
     exit(0);
 }
 

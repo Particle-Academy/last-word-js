@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import cases from "../test/fixtures/charts.json";
 import { Agent, DEFAULT_PALETTE, chartLabel, chartNum, chartParseNum, unzipSync, zipSync } from "../src";
+import { blockSchema } from "./support/json-schema";
 
 /*
  * The `chart` block (last-word#4): a native Word chart written from the same
@@ -271,9 +272,7 @@ describe("chart block: teaching it", () => {
   });
 
   it("publishes the chart block in the JSON schema, with the supported types", () => {
-    const schema: Any = Agent.jsonSchema();
-    const block = schema.definitions.block;
-    expect(block.properties.type.enum).toContain("chart");
+    const block = blockSchema("chart");
     expect(block.properties.option.properties.series.items.properties.type.enum).toEqual(["bar", "line", "pie"]);
     expect(block.properties).toHaveProperty("numberFormat");
   });

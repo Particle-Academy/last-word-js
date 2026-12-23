@@ -28,6 +28,9 @@ Tests are vitest, under `tests/`, with fixtures in `tests/fixtures` and
   `scripts/php-tobytes.php` through `php` (resolved via the shell) and diffs
   each part of the unzipped output, since PHP writes DEFLATE with real mtimes
   and this port writes STORE with a fixed date. It needs `php` on the path.
+- **The JSON Schema is PHP's.** `src/schema/document-schema.json` is generated:
+  `php scripts/php-diff.php --json-schema > src/schema/document-schema.json`. A
+  test in `tests/schema.test.ts` compares it with the PHP package.
 
 ## Changelog
 

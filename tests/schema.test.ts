@@ -1,6 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { Agent, SchemaException, Schema, Validator, VERSION } from "../src";
 import canonical from "../test/fixtures/canonical.json";
+import { PHP_READY, phpJsonSchema } from "./support/php-engine";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -105,9 +106,22 @@ describe("toBytes gating", () => {
 describe("jsonSchema / version", () => {
   it("exports a JSON Schema for LLM tool registration", () => {
     const schema: Any = Agent.jsonSchema();
-    expect(schema.title).toBe("LastWord Doc");
+    expect(schema.title).toBe("LastWord Document");
     expect(schema.required).toEqual(["blocks"]);
-    expect(schema.definitions.block.properties.type.enum).toEqual([...Schema.BLOCK_TYPES]);
+    expect(schema.$defs.block.oneOf.map((block: Any) => block.properties.type.const).sort()).toEqual([...Schema.BLOCK_TYPES].sort());
+  });
+
+  it.skipIf(!PHP_READY)("publishes PHP's schema, less its portable input", () => {
+    expect(Agent.jsonSchema()).toEqual(phpJsonSchema());
+  });
+
+  it("resolves every reference it makes, and hands out a copy", () => {
+    const schema: Any = Agent.jsonSchema();
+    const refs = [...JSON.stringify(schema).matchAll(/"\$ref":"#\/\$defs\/(\w+)"/g)].map((m) => m[1]!);
+    expect(refs.length).toBeGreaterThan(20);
+    expect(refs.filter((name) => schema.$defs[name] === undefined)).toEqual([]);
+    schema.$defs.run = null;
+    expect((Agent.jsonSchema() as Any).$defs.run).not.toBeNull();
   });
 
   it("reports its version, which is the PACKAGE version", () => {

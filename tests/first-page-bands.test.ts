@@ -248,7 +248,7 @@ describe("the model rules for first and even bands", () => {
       expect(page).toHaveProperty([key]);
       expect((page[key] as Any).oneOf).toEqual((page.header as Any).oneOf);
     }
-    expect((page.header as Any).oneOf).toEqual([{ $ref: "#/definitions/band" }, { $ref: "#/definitions/blocksBand" }]);
+    expect((page.header as Any).oneOf).toEqual([{ $ref: "#/$defs/band" }, { $ref: "#/$defs/blocksBand" }]);
     expect(Schema.PAGE_BANDS).toEqual(["header", "footer", "firstHeader", "firstFooter", "evenHeader", "evenFooter"]);
   });
 

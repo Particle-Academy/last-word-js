@@ -37,6 +37,9 @@ export function askPhp(cases: Any[]): Any[] {
   }
 }
 
+/** `Agent::jsonSchema()`, less the `portable` input this port does not read. */
+export const phpJsonSchema = (): Any => JSON.parse(php([SCRIPT, "--json-schema"]));
+
 export const b64 = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64");
 export const unb64 = (text: string): Uint8Array => new Uint8Array(Buffer.from(text, "base64"));
 

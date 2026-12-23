@@ -36,9 +36,10 @@ commands.
   carries a letterhead's headers, footers and page; `templateFirstPageOnly: true`
   keeps it on page one.
 - **Read:** `read(bytes)` / `fromBytes(bytes)` takes `.docx`, `.doc`, `.odt` and
-  `.rtf`, decided from the bytes.
+  `.rtf`, decided from the bytes. A .docx with tracked changes reads as accepted;
+  `preserveTrackedChanges` keeps them and `refuseTrackedChanges` throws.
 - **Editor bridge:** `toMarkdown(doc)` / `fromMarkdown(md)` (GFM).
-- **For an LLM:** `jsonSchema()` for tool-use, `guide()` for the agent guide
+- **For an LLM:** `jsonSchema()` for tool-use (PHP's schema; definitions under `$defs`), `guide()` for the agent guide
   below, `describe(doc)` for a plain-text summary.
 - **Versions as ops:** `diff`, `reduce`, `opSchema`, `equivalent`.
   `reduceWithReport(doc, ops)` returns `{document, skipped}`: reduce()'s

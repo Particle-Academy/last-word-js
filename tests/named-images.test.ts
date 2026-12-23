@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Agent, ImageRefused, SchemaException, unzipSync } from "../src";
+import { blockSchema } from "./support/json-schema";
 
 /**
  * Named images (CC-fancy-0039): the HOST registers images with the writer --
@@ -183,14 +184,14 @@ describe("named images", () => {
   });
 
   it("lists the names in the schema, and leaves the schema alone without them", () => {
-    const src: Any = ((Agent.jsonSchema(options()) as Any).definitions.block.properties.src);
+    const src: Any = blockSchema("image", Agent.jsonSchema(options())).properties.src;
     expect(src.description).toBe(fixture.schemaSrcDescription);
     const re = new RegExp(src.pattern);
     expect(re.test("image:logo")).toBe(true);
     expect(re.test("image:other")).toBe(false);
     expect(re.test("data:image/png;base64,AAAA")).toBe(true);
     expect(Agent.jsonSchema({})).toEqual(Agent.jsonSchema());
-    expect((Agent.jsonSchema() as Any).definitions.block.properties.src).toEqual({ type: "string" });
+    expect(blockSchema("image").properties.src.pattern).toBe("^data:image/(png|jpe?g);base64,");
   });
 
   it.each(CASES)("writes %s with every part typed and every relationship resolving", (name) => {

@@ -445,8 +445,8 @@ export const Agent = {
     const schema = Schema.jsonSchema();
     const images = NamedImages.fromOptions(options);
     if (images === null) return schema;
-    const block = ((schema as Any).definitions as Any).block as Any;
-    block.properties.src = { type: "string", pattern: images.srcPattern(), description: images.srcDescription() };
+    const image = ((schema as Any).$defs.block.oneOf as Any[]).find((block) => block.properties.type.const === "image");
+    Object.assign(image.properties.src, { pattern: images.srcPattern(), description: images.srcDescription() });
     return schema;
   },
 

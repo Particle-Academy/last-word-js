@@ -29,7 +29,7 @@ describe("page geometry: header and footer distances", () => {
   it("publishes the header and footer distances under page.margins", () => {
     const schema = Agent.jsonSchema() as Any;
     const ref: string = schema.properties.page.properties.margins.$ref;
-    const margins = schema.definitions[ref.slice("#/definitions/".length)];
+    const margins = schema.$defs[ref.slice("#/$defs/".length)];
 
     expect(Object.keys(margins.properties)).toEqual(["top", "right", "bottom", "left", "header", "footer"]);
     expect(margins.properties.header.minimum).toBe(0);

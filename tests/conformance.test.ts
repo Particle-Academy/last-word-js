@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { loadSuite, runTable, formatSummary, deepEquals, fixtureBytes } from "@particle-academy/fancy-conformance";
 import type { CaseResult, ConformanceCase, FileRef, RunSummary } from "@particle-academy/fancy-conformance";
 
-import { Agent, unzipSync } from "../src";
+import { Agent, sniffImageSize, unzipSync } from "../src";
 import { parseXml, el, els, at, type XmlNode } from "../src/reader/xml";
 
 /**
@@ -369,6 +369,68 @@ describe("fancy-conformance: doc-model/page-refusal", () => {
     }
     expect(failed).toEqual([]);
     expect(cases.length).toBeGreaterThanOrEqual(18);
+  });
+});
+
+describe("fancy-conformance: shared/image-header", () => {
+  it("sniffs every row", () => {
+    // Not through runTable(): the fixture still skips row 0011 for Node (fill bytes before
+    // a JPEG marker), which this package now reads. Every row is compared, none skipped.
+    const { cases } = loadSuite("shared/image-header");
+    const failed = cases
+      .map((row) => ({ id: row.id, want: row.expected, got: sniffImageSize(new Uint8Array(Buffer.from((row.input as { base64: string }).base64, "base64"))) }))
+      .filter((row) => !deepEquals(row.got, row.want));
+    expect(failed).toEqual([]);
+    expect(cases.length).toBeGreaterThanOrEqual(16);
+  });
+});
+
+/**
+ * The last-word half of `doc-model/shared`: the published JSON Schema has exactly the
+ * properties the row gives last-word, and its keywords are the row's `lastWord`.
+ */
+describe("fancy-conformance: doc-model/shared", () => {
+  const schema = Agent.jsonSchema() as Any;
+  const block = (type: string): Any => schema.$defs.block.oneOf.find((b: Any) => b.properties.type.const === type);
+  const row = (): Any => block("table").properties.rows.items;
+
+  /** The schema node a row's `def` names. An unknown one is undefined, and fails its row. */
+  const node = (def: string): Any =>
+    (({
+      document: schema,
+      page: schema.properties.page,
+      pageBorder: schema.properties.page.properties.border,
+      tableRow: row(),
+      tableCell: row().properties.cells.items,
+      shapeOutline: block("shape").properties.outline,
+      anchorHorizontal: schema.$defs.anchor.properties.horizontal,
+      anchorVertical: schema.$defs.anchor.properties.vertical,
+      defaultSize: schema.properties.defaultSize,
+    }) as Record<string, Any>)[def] ?? schema.$defs[def] ?? block(def);
+
+  const KEYWORDS = ["type", "pattern", "enum", "minimum", "maximum", "exclusiveMinimum"];
+
+  function answer(fn: string, def: string): unknown {
+    if (fn === "compare") {
+      const names: string[] = def === "blockTypes" ? schema.$defs.block.oneOf.map((b: Any) => b.properties.type.const) : Object.keys(node(def)?.properties ?? {});
+      return names.sort();
+    }
+    const [head = "", ...path] = def.split(".");
+    const at = path.reduce((found: Any, key) => found?.properties?.[key], node(head));
+    return Object.fromEntries(KEYWORDS.filter((key) => at?.[key] !== undefined).map((key) => [key, at[key]]));
+  }
+
+  it("satisfies the last-word half of every row", () => {
+    const { cases } = loadSuite("doc-model/shared");
+    const failed: string[] = [];
+    for (const each of cases) {
+      const expected = each.expected as { both?: string[]; lastWordOnly?: string[]; lastWord?: unknown };
+      const want = each.fn === "compare" ? [...(expected.both ?? []), ...(expected.lastWordOnly ?? [])].sort() : expected.lastWord;
+      const got = answer(each.fn as string, (each.input as { def: string }).def);
+      if (!deepEquals(got, want)) failed.push(`${each.id} expected ${JSON.stringify(want)} got ${JSON.stringify(got)}`);
+    }
+    expect(failed).toEqual([]);
+    expect(cases.length).toBeGreaterThanOrEqual(36);
   });
 });
 

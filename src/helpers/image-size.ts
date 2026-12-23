@@ -75,8 +75,13 @@ export function jpegSize(bytes: Uint8Array): ImageSize | null {
       continue;
     }
     const marker = bytes[i + 1]!;
+    // A fill byte: any number of them may stand before a marker, so step over one only.
+    if (marker === 0xff) {
+      i++;
+      continue;
+    }
     // Standalone markers without a length segment.
-    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01 || marker === 0xff) {
+    if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
       i += 2;
       continue;
     }
