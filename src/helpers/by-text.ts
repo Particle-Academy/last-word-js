@@ -1,5 +1,5 @@
-/** Texts at least this long are told apart below: an engine may hash one of them by its length alone. */
-export const LONG = 4096;
+/** Texts at least this long are told apart below: V8 hashes one by its length alone, and a shorter one by all of it. */
+const LONG = 16384;
 
 /** One text, or where the texts below differ: the unit at `at` leads on to each. */
 type Node<T> = { text: string; value: T } | { at: number; next: Map<number, Node<T>> };

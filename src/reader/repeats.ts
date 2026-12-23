@@ -1,4 +1,4 @@
-import { ByText, LONG } from "../helpers/by-text";
+import { ByText } from "../helpers/by-text";
 import { isPlainObject } from "../util";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -39,6 +39,9 @@ export class Repeats {
   }
 }
 
+/** A text at least this long is not repeated in the JSON of a header or a footnote: thousands of runs may share it. */
+export const SHARED_TEXT = 256;
+
 /**
  * The UTF-8 length of a value as compact JSON, without the bytes of any image in it: repeats
  * share those. A long text is measured once, in `texts`, and never in the JSON built here:
@@ -48,7 +51,7 @@ export function jsonBytes(value: unknown, texts = new ByText<number>()): number 
   let long = 0;
   const json = JSON.stringify(value, function (this: Any, key, one) {
     if (key === "src" && this.type === "image") return "";
-    if (typeof one !== "string" || one.length < LONG) return one;
+    if (typeof one !== "string" || one.length < SHARED_TEXT) return one;
     let size = texts.get(one);
     if (size === undefined) texts.add(one, (size = utf8(JSON.stringify(one)) - 2)); // its quotes are in the JSON
     long += size;

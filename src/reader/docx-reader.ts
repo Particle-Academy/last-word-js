@@ -10,7 +10,7 @@
  */
 
 import { base64Encode } from "../helpers/image-size";
-import { ByText, LONG } from "../helpers/by-text";
+import { ByText } from "../helpers/by-text";
 import type { Block, Doc, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
@@ -18,7 +18,7 @@ import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
 import { foldCase } from "../schema/run-walk";
 import { NS_W, asBox, branch, readVml, readWsp, type ReadShape } from "./shape-reader";
-import { Repeats, jsonBytes } from "./repeats";
+import { Repeats, SHARED_TEXT, jsonBytes } from "./repeats";
 import { DocxComments } from "./docx-comments";
 import { MOVE_RANGES, RevisionState, countInto, markDeleted, mayHoldRevisions, revisionElements, unkeptElements } from "./tracked-changes";
 import { TrackedChangesRefused } from "../exceptions";
@@ -528,7 +528,7 @@ export class DocxReader {
     let id = this.bandIds.get(band);
     if (id === undefined) {
       const json = JSON.stringify(band, (_key, one) => {
-        if (typeof one !== "string" || one.length < LONG) return one;
+        if (typeof one !== "string" || one.length < SHARED_TEXT) return one;
         let n = this.bandTexts.get(one);
         if (n === undefined) this.bandTexts.add(one, (n = this.bandTexts.size));
         return n; // no text is a number, so the two are never confused
@@ -2311,13 +2311,13 @@ function legacyBookmarkLanguage(p: XmlNode): string | null {
   return name === undefined ? null : name.slice(prefix.length);
 }
 
-/** Concatenated visible text of a paragraph (tabs and soft breaks included). */
 /** Blocks with every tracked change accepted, and how many there were. */
 function acceptedBlocks(blocks: Block[]): { blocks: Block[]; changes: number } {
   const { blocks: accepted, counts } = Revisions.acceptBlocks(blocks);
   return { blocks: accepted.filter((block): block is Block => block !== null), changes: counts.reduce((a, b) => a + b, 0) };
 }
 
+/** Concatenated visible text of a paragraph (tabs and soft breaks included). */
 function plainText(runs: Run[]): string {
   return runs.map((r) => r.text).join("");
 }

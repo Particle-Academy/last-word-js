@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { Agent, unzipSync } from "../src";
+import { Agent, unzipSync, zipSync } from "../src";
 import { PHP_READY, sameFiles } from "./support/php-engine";
 
 /** Each part holds one relationship for each different external link target, however many runs link to it. */
@@ -46,6 +46,30 @@ describe("a link target many runs share", () => {
   });
 
   it.skipIf(!PHP_READY)("is written as PHP writes it", () => sameFiles([{ name: "links", doc: everywhere(64, [LONG, ...OTHERS]) }]));
+
+  it("is charged for each run that has it when a footnote is shown again, and no text is built of them all", { timeout: 60000 }, () => {
+    /** A document that marks its one footnote twice. */
+    const twice = (note: Any): Uint8Array => {
+      const files = unzipSync(Agent.toBytes({ blocks: [{ type: "paragraph", runs: [{ text: "a" }, { text: "", footnote: { blocks: [note] } }] }] }));
+      const body = new TextDecoder().decode(files["word/document.xml"]!);
+      const id = /<w:footnoteReference w:id="\d+"\/>/.exec(body)![0];
+      files["word/document.xml"] = new TextEncoder().encode(body.replace(id, id + id));
+      return zipSync(Object.entries(files).map(([name, data]) => ({ name, data })));
+    };
+    const notes = (doc: Any): number => doc.blocks[0].runs.filter((r: Any) => r.footnote).length;
+
+    // To the byte: quotes and letters of more than one byte count as they are in JSON.
+    const target = `https://example.com/"\u00e9\u4e2d${"a".repeat(20000)}`;
+    const note = linked(30, [target, target.slice(0, 300), LONG]);
+    const cost = Buffer.byteLength(JSON.stringify([note]));
+    expect(notes(Agent.read(twice(note), { maxRepeatedBytes: cost }))).toBe(2);
+    expect(notes(Agent.read(twice(note), { maxRepeatedBytes: cost - 1 }))).toBe(1);
+
+    // 1,200 MB as JSON, and 100 KB in the file.
+    const doc = Agent.read(twice(linked(12000, [LONG + LONG]))) as Any;
+    expect(notes(doc)).toBe(1);
+    expect(doc.unrepresented).toEqual([{ where: "/blocks", kind: "layout-not-preserved", count: 1 }]);
+  });
 
   it("does not make headers too long to compare, or to charge for", { timeout: 60000 }, () => {
     // As text, the links of one header here are over 1,000 MB, and of the file 100 KB.
