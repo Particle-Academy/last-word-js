@@ -614,9 +614,9 @@ export class DocxWriter {
   /** The kinds the first stretch takes from the template's section: their parts and media are carried. */
   private templateKinds: BandKind[] = [];
 
-  /** The next NUMBERED relationship id: the bands' own (rIdHeader1 / rIdFooter1) are named, and not counted. */
+  /** The next relationship id of the part being written. Every one in its list is numbered, from 1: the bands' own (rIdHeader1 / rIdFooter1) are named, and kept apart. */
   private nextRelId(): string {
-    return `rId${this.rels.filter((r) => /^rId\d+$/.test(r.id)).length + 1}`;
+    return `rId${this.rels.length + 1}`;
   }
 
   /**

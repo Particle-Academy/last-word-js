@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { Agent, NamedImages } from "../src";
+import { Agent, NamedImages, unzipSync } from "../src";
 import { ByText } from "../src/helpers/by-text";
 import { NS, docx, p, run, words } from "./support/docx";
 
@@ -79,6 +79,21 @@ describe("pictures alike but for a byte", () => {
   });
 });
 
+describe("many drawings of one picture", () => {
+  it("are numbered as they come, in the body, a header and a footnote", { timeout: 120000 }, () => {
+    const small = image(url(PNG));
+    const drawn = (n: number): Any[] => Array.from({ length: n }, () => small);
+    const doc = { page: { header: { blocks: drawn(10000) } }, blocks: [...drawn(40000), { type: "paragraph", runs: [{ text: "x" }, { text: "", footnote: { blocks: drawn(10000) } }] }] };
+    let files: Record<string, Uint8Array> = {};
+    expect(seconds(() => (files = unzipSync(Agent.toBytes(doc))))).toBeLessThan(8);
+    for (const [part, n, first] of [["document", 40000, 3], ["header1", 10000, 1], ["footnotes", 10000, 1]] as const) {
+      const ids = [...new TextDecoder().decode(files[`word/_rels/${part}.xml.rels`]!).matchAll(/ Id="rId(\d+)" Type="[^"]*\/image"/g)].map((m) => Number(m[1]));
+      expect(ids.length, part).toBe(n);
+      expect(ids.every((id, i) => id === first + i), part).toBe(true);
+    }
+  });
+});
+
 describe("a picture shown 100 times is one string", () => {
   it("in a repaired document", () => {
     const src = url(png(4 * MB));
@@ -109,9 +124,9 @@ describe("a picture shown 100 times is one string", () => {
 
 describe("ByText", () => {
   it("never takes one text for another, wherever they differ", () => {
-    const base = "a".repeat(5000);
+    const base = "a".repeat(20000);
     const at = (i: number, c: string): string => base.slice(0, i) + c + base.slice(i + 1);
-    const texts = [base, at(0, "b"), at(4999, "b"), at(4999, "c"), at(2500, "b"), at(2500, "c"), at(4999, "b").replace("a", "b"), base + "a", base.slice(1), "", "a", "b", at(4998, "\u4e2d"), at(4095, "b"), at(4096, "b")];
+    const texts = [base, at(0, "b"), at(19999, "b"), at(19999, "c"), at(2500, "b"), at(2500, "c"), at(19999, "b").replace("a", "b"), base + "a", base.slice(1), "", "a", "b", at(19998, "\u4e2d"), at(16383, "b"), at(16384, "b"), base.slice(0, 16383), base.slice(0, 16384), at(9, "b").slice(0, 16383), at(9, "b").slice(0, 16384)];
     const map = new ByText<number>();
     texts.forEach((text, i) => {
       expect(map.get(text), `${i} before`).toBeUndefined();
@@ -120,6 +135,6 @@ describe("ByText", () => {
       texts.forEach((other, k) => expect(map.get(Buffer.from(other).toString()), `${k} with ${i}`).toBe(k <= i ? k : undefined));
     });
     expect(map.size).toBe(texts.length);
-    for (let i = 1; i < 4998; i += 7) if (i !== 2500 && i !== 4095 && i !== 4096) expect(map.get(at(i, "z"))).toBeUndefined();
+    for (let i = 1; i < 19998; i += 97) expect(map.get(at(i, "z"))).toBeUndefined();
   });
 });
