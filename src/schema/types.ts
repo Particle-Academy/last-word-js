@@ -14,7 +14,9 @@ export type BlockType =
   | "image"
   | "chart"
   | "pageBreak"
-  | "hr";
+  | "hr"
+  | "toc"
+  | "columnBreak";
 
 export type Align = "left" | "center" | "right" | "justify";
 export type VAlign = "top" | "center" | "bottom";
@@ -67,6 +69,7 @@ export interface Run {
   strike?: boolean;
   code?: boolean;
   smallCaps?: boolean;
+  /** A URL, or `#name` to jump to the run whose `bookmark` is `name`. */
   link?: string;
   /** #RRGGBB */
   color?: string;
@@ -85,6 +88,18 @@ export interface Run {
    * another footnote.
    */
   footnote?: Footnote;
+  /**
+   * Names the place this run marks, so `link: "#name"` can jump to it. A letter, then
+   * letters, digits or `_`, at most 40; unique in the document, ignoring case. A run with
+   * `text: ""` marks a point. Body text only.
+   */
+  bookmark?: string;
+  /**
+   * One field token (`{page}`, `{date:yyyy-MM-dd}` ...) as a live Word field in body text;
+   * `text` is what it shows until Word updates it. In a header or footer write the token in
+   * the text instead.
+   */
+  field?: string;
   [key: string]: unknown;
 }
 
@@ -252,7 +267,42 @@ export interface ChartBlock {
 export interface PageBreakBlock {
   type: "pageBreak";
   /** Change the page from here on. Word: a section break. See `Schema.stretches()`. */
-  page?: Omit<Page, never>;
+  page?: BreakPage;
+}
+
+/** A break's page: what changes from here on. `background` is the document's alone. */
+export interface BreakPage extends Page {
+  /**
+   * `nextPage` (the default) starts a new page; `continuous` carries on down the same one,
+   * and may change `columns` only. Never inherited by a later break.
+   */
+  start?: "nextPage" | "continuous";
+}
+
+/** Move on to the next text column. Top level of the body, where `page.columns` has two or more. */
+export interface ColumnBreakBlock {
+  type: "columnBreak";
+}
+
+/** A section's text columns (Word's `w:cols`). */
+export interface Columns {
+  /** 1 to 45. `{count: 1}`, alone, goes back to one column. */
+  count: number;
+  /** Points between columns, 36 by default. */
+  space?: number;
+  /** A line between the columns. */
+  separator?: boolean;
+  /** One width per column, in points, for unequal columns. */
+  widths?: number[];
+  /** With `widths`, instead of `space`: one gap per column but the last. */
+  spaces?: number[];
+}
+
+/** A table of contents of the document's headings, filled in by Word when the file opens. Top level of the body. */
+export interface TocBlock {
+  type: "toc";
+  /** Headings 1 to this level, 3 by default. */
+  levels?: number;
 }
 
 export interface HrBlock {
@@ -269,6 +319,8 @@ export type Block =
   | ImageBlock
   | ChartBlock
   | PageBreakBlock
+  | ColumnBreakBlock
+  | TocBlock
   | HrBlock;
 
 /**
@@ -345,6 +397,8 @@ export interface Page {
   background?: string;
   /** A frame round every page. */
   border?: PageFrame;
+  /** Text columns; inherited by later breaks. The gaps and columns must fit the text width. */
+  columns?: Columns;
 }
 
 /**
@@ -368,8 +422,9 @@ export interface FieldToken {
 
 /**
  * What `read()` found in a file and could not represent: locations and counts
- * only, never document text. Here, `{ where: "/page", kind: "layout-not-preserved",
- * count }`, one per file, counting the section breaks flattened into one page setup.
+ * only, never document text. `where` is `/blocks`, `/page`, a break's place, or a band
+ * (`/page/header`); `kind` is one of the kinds PHP's reader reports, such as `image`,
+ * `nested-block`, `chart`, `shape` and `layout-not-preserved`.
  */
 export interface UnrepresentedNote {
   where: string;

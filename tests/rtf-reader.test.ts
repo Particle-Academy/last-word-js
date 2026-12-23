@@ -105,10 +105,10 @@ describe("formatting", () => {
     ]);
   });
 
-  it("keeps a bookmark hyperlink as an anchor", () => {
+  it("drops a link to a bookmark this format's reader does not read, and keeps its text", () => {
     // RTF escapes the field switch's backslash: \\l, not \l (a control word).
     const field = String.raw`{\field{\*\fldinst HYPERLINK \\l "intro"}{\fldrslt top}}`;
-    expect(rtfBlocks(field + String.raw`\par`)[0].runs).toEqual([{ text: "top", link: "#intro" }]);
+    expect(rtfBlocks(field + String.raw`\par`)[0].runs).toEqual([{ text: "top" }]);
   });
 
   it("keeps another field's result and drops its instruction", () => {

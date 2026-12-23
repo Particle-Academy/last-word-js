@@ -24,6 +24,7 @@ function mergePage(page: Record<string, unknown>, change: Record<string, unknown
   const out: Record<string, unknown> = { ...page };
   delete out.firstHeader;
   delete out.firstFooter;
+  delete out.start;
   for (const [key, value] of Object.entries(change)) {
     if (value === undefined || value === null || key === "background") continue;
     if (key === "margins" && isPlainObject(value) && isPlainObject(out.margins)) {
@@ -53,6 +54,8 @@ export const Schema = {
     "chart",
     "pageBreak",
     "hr",
+    "toc",
+    "columnBreak",
   ] as const,
   ALIGNMENTS: ["left", "center", "right", "justify"] as const,
   BORDER_STYLES: ["single", "double", "dashed", "dotted", "none"] as const,
@@ -76,14 +79,69 @@ export const Schema = {
    * a footnote is refused too (Word has no such thing), and so is a footnote in
    * a header or footer, which Word cannot hold.
    */
-  FOOTNOTE_REFUSED_TYPES: ["chart", "pageBreak", "portable"] as const,
+  FOOTNOTE_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak"] as const,
 
   /**
    * Block types a `{blocks}` header or footer refuses, at any depth (PHP
    * `Schema::BAND_REFUSED_TYPES`): a chart's parts are wired to the body, and a
    * page break means nothing in a running header.
    */
-  BAND_REFUSED_TYPES: ["chart", "pageBreak", "portable"] as const,
+  BAND_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak"] as const,
+
+  /**
+   * A bookmark name (a run's `bookmark`, and what follows `#` in an internal link): Word's
+   * own rule, in ASCII. A leading `_` is Word's hidden bookmark (`_Toc`, `_GoBack`), which
+   * the grammar keeps an agent out of. Names are compared ignoring case, as Word does.
+   */
+  BOOKMARK_NAME: /^[A-Za-z][A-Za-z0-9_]{0,39}$/,
+
+  /** The pre-0.2.0 code-language bookmark prefix, still read as a code block's language. */
+  BOOKMARK_RESERVED_PREFIX: "LastWordCode_",
+
+  /** The most bookmarks a document may hold. */
+  MAX_BOOKMARKS: 10000,
+
+  /** The most `toc` blocks a document may hold: each one repeats every heading. */
+  MAX_TOCS: 10,
+
+  /** A toc's `levels` when it does not say: headings 1 to 3, Word's own default. */
+  TOC_LEVELS_DEFAULT: 3,
+
+  /** Whether a value is a valid bookmark name (the reserved prefix aside). */
+  isBookmarkName(value: unknown): value is string {
+    return typeof value === "string" && this.BOOKMARK_NAME.test(value);
+  },
+
+  /** Whether a value is exactly one field token: what a run's `field` takes. */
+  isFieldToken(value: unknown): value is string {
+    return typeof value === "string" && this.FIELD_TOKEN.exec(value)?.[0] === value;
+  },
+
+  /**
+   * The most text columns a section may have: Word's own ceiling. The format sets none,
+   * so this caps what an agent can make the writer and a reader do.
+   */
+  MAX_COLUMNS: 45,
+
+  /**
+   * The narrowest a column may be, in points (a quarter inch). This package's rule, not
+   * Word's: it is what makes "the columns fit the page" a check a count can fail.
+   */
+  MIN_COLUMN_WIDTH: 18,
+
+  /** The gap between columns when `columns.space` does not say: Word's half inch. */
+  COLUMN_SPACE_DEFAULT: 36,
+
+  COLUMNS_KEYS: ["count", "space", "separator", "widths", "spaces"] as const,
+
+  /**
+   * How a break's section starts (`pageBreak.page.start`, Word's `w:type`): a new page, or
+   * `continuous`, on the same page, which is how columns change partway down one.
+   */
+  SECTION_STARTS: ["nextPage", "continuous"] as const,
+
+  /** What a continuous break may change: the columns, and nothing that needs a new page. */
+  CONTINUOUS_KEYS: ["start", "columns"] as const,
 
   /**
    * The page object's own keys, which an agent writes straight on a `pageBreak`
@@ -103,6 +161,8 @@ export const Schema = {
     "evenFooter",
     "background",
     "border",
+    "columns",
+    "start",
   ] as const,
 
   /**

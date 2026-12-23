@@ -1,11 +1,18 @@
-import { clone, isNumeric, isPlainObject } from "../util";
+import { clone, isNumeric, isPlainObject, phpRound, phpTruthy } from "../util";
 import { Schema } from "./schema";
 import type { ValidationError } from "./types";
-import { Validator, hasFootnote, validateChart } from "./validator";
+import { Validator, hasFootnote, needsNewPage, validateChart } from "./validator";
+import { columnCount, fitColumns, isFiniteNumber, textTwips, textWidth } from "./columns";
+import { allRuns, foldCase, mapRuns } from "./run-walk";
 import { chartLabel } from "../helpers/chart";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
+
+/** A block's or item's runs, or the `text` an agent typed on it instead. */
+function runsOf(owner: Any): Any {
+  return !Array.isArray(owner.runs) && typeof owner.text === "string" ? owner.text : owner.runs;
+}
 
 /** A scalar as PHP's `(string)` cast gives it (true "1", false ""); null for anything else. */
 function scalarText(value: unknown): string | null {
@@ -90,21 +97,212 @@ export class Repairer {
     // note, as PHP does: a header or footer cannot hold one. Every band key,
     // first and even included (PHP 0.16.0).
     if (isPlainObject(out.page)) {
-      out.page = this.repairPageDecoration(out.page, "/page");
-      for (const kind of Schema.PAGE_BANDS) {
-        const band = out.page[kind];
-        if (isPlainObject(band) && Array.isArray((band as Any).blocks)) {
-          this.context = "band";
-          try {
-            (band as Any).blocks = this.repairBlocks((band as Any).blocks, `/page/${kind}/blocks`);
-          } finally {
-            this.context = "body";
-          }
-        }
+      if ("start" in out.page) {
+        delete (out.page as Any).start;
+        this.notes.push({ path: "/page/start", message: "removed start from the document page: it says how a break's stretch begins" });
+      }
+      out.page = this.repairPage(out.page, "/page");
+    }
+    this.repairColumnsFit(out);
+
+    return this.repairBookmarks(out);
+  }
+
+  /**
+   * The document-wide half of bookmarks and internal links, once every run is repaired: a toc
+   * past `MAX_TOCS` goes; a bookmark whose name is taken, or past `MAX_BOOKMARKS`, loses its
+   * name; an internal link to no bookmark loses its link and keeps its text. Mirrors PHP.
+   */
+  private repairBookmarks(doc: Any): Any {
+    const note = (path: string, message: string): void => void this.notes.push({ path, message });
+    let tocs = 0;
+    doc.blocks = (doc.blocks as Any[]).filter((block, i) => {
+      if (block?.type !== "toc" || ++tocs <= Schema.MAX_TOCS) return true;
+      note(`/blocks/${i}`, `dropped a toc: a document holds at most ${Schema.MAX_TOCS}`);
+      return false;
+    });
+    if (!allRuns(doc).some(({ run }) => run.bookmark !== undefined || (typeof run.link === "string" && run.link.startsWith("#")))) return doc;
+
+    const seen = new Map<string, string>();
+    const named = mapRuns(doc, (run, path, where) => {
+      if (where !== "body" || !Schema.isBookmarkName(run.bookmark)) return run;
+      const { bookmark, ...rest } = run;
+      const taken = seen.get(foldCase(bookmark));
+      if (taken !== undefined) note(`${path}/bookmark`, `dropped bookmark "${bookmark}": the name is already used at ${taken}`);
+      else if (seen.size >= Schema.MAX_BOOKMARKS) note(`${path}/bookmark`, `dropped a bookmark: a document holds at most ${Schema.MAX_BOOKMARKS}`);
+      else {
+        seen.set(foldCase(bookmark), path);
+        return run;
+      }
+      return rest;
+    });
+    return mapRuns(named, (run, path) => {
+      if (typeof run.link !== "string" || !run.link.startsWith("#") || seen.has(foldCase(run.link.slice(1)))) return run;
+      const { link, ...rest } = run;
+      note(`${path}/link`, `dropped the link to "${link}": no bookmark of that name; the text stays`);
+      return rest;
+    });
+  }
+
+  /** A table of contents: `levels` coerced and clamped to 1-6; one nested in a quote or a cell is dropped. */
+  private repairToc(block: Any, path: string): Record<string, unknown> | null {
+    if (this.context === "body" && !/^\/blocks\/\d+$/.test(path)) {
+      this.notes.push({ path, message: "dropped a toc: it goes at the top level of the body, not in a quote or a table cell" });
+      return null;
+    }
+    if (!("levels" in block)) return { type: "toc" };
+    const n = Number(block.levels);
+    if (!isNumeric(block.levels) || !Number.isInteger(n)) {
+      this.notes.push({ path: `${path}/levels`, message: "dropped toc levels that are not a whole number" });
+      return { type: "toc" };
+    }
+    const levels = Math.max(1, Math.min(Schema.MAX_HEADING_LEVEL, n));
+    if (levels !== block.levels) this.notes.push({ path: `${path}/levels`, message: `set toc levels ${block.levels} to ${levels}` });
+    return { type: "toc", levels };
+  }
+
+  /** A run's `bookmark` and `field`, where the context and the grammar allow them. */
+  private repairRunMarks(run: Any, path: string): void {
+    if (run.bookmark !== undefined) {
+      const name = run.bookmark;
+      let why: string | null = null;
+      if (this.context === "band") why = "dropped a bookmark: a header or footer cannot hold one";
+      else if (this.context === "footnote") why = "dropped a bookmark: a footnote cannot hold one";
+      else if (!Schema.isBookmarkName(name) || name.startsWith(Schema.BOOKMARK_RESERVED_PREFIX)) {
+        why = "dropped a bookmark whose name is not a letter, then letters, digits or _, at most 40 characters (or is reserved)";
+      }
+      if (why !== null) {
+        delete run.bookmark;
+        this.notes.push({ path: `${path}/bookmark`, message: why });
       }
     }
+    if (run.field !== undefined) {
+      const at = `${path}/field`;
+      if (!Schema.isFieldToken(run.field)) {
+        delete run.field;
+        this.notes.push({ path: at, message: "dropped a field that is not exactly one field token; the text stays" });
+      } else if (this.context === "band") {
+        run.text = run.field;
+        delete run.field;
+        this.notes.push({ path: at, message: "moved the field into the text as its token: a header or footer takes the token in its text" });
+      }
+    }
+  }
 
-    return out;
+  /** A page object, wherever it sits: its decoration, its columns' shape, and the blocks of its bands. */
+  private repairPage(input: Any, at: string): Any {
+    const page = this.repairPageDecoration(input, at);
+    if ("columns" in page) {
+      const columns = this.repairColumnsShape(page.columns, `${at}/columns`);
+      if (columns === null) delete page.columns;
+      else page.columns = columns;
+    }
+    for (const kind of Schema.PAGE_BANDS) {
+      const band = page[kind];
+      if (!isPlainObject(band) || !Array.isArray((band as Any).blocks)) continue;
+      const outer = this.context;
+      this.context = "band";
+      try {
+        const path = `${at}/${kind}/blocks`;
+        page[kind] = { ...band, blocks: this.dropRefused(this.repairBlocks((band as Any).blocks, path), path) };
+      } finally {
+        this.context = outer;
+      }
+    }
+    return page;
+  }
+
+  /**
+   * A `columns` value's shape: not an object, or no usable count, and it goes; a count past
+   * `MAX_COLUMNS` is clamped; bad gaps and widths go, so the columns are equal. Whether it
+   * FITS is `repairColumnsFit()`'s, once every page is known. Null is no columns. Notes and
+   * results are PHP's (`Repairer::repairColumnsShape()`).
+   */
+  private repairColumnsShape(columns: Any, path: string): Any | null {
+    const note = (where: string, message: string): void => void this.notes.push({ path: where, message });
+    if (!isPlainObject(columns) || Object.keys(columns).length === 0) {
+      note(path, "removed columns that are not an object: one column");
+      return null;
+    }
+    const c = columns as Any;
+    let count = typeof c.count === "string" && /^\s*\d+\s*$/.test(c.count) ? Number(c.count) : c.count;
+    if (!Number.isInteger(count) || count < 1) {
+      note(path, "removed columns with no whole count of 1 or more: one column");
+      return null;
+    }
+    if (count > Schema.MAX_COLUMNS) {
+      note(`${path}/count`, `set columns count ${count} to ${Schema.MAX_COLUMNS}, the most Word allows`);
+      count = Schema.MAX_COLUMNS;
+    }
+    const unknown = Object.keys(c).filter((k) => !(Schema.COLUMNS_KEYS as readonly string[]).includes(k)).length;
+    if (unknown > 0) {
+      // The keys are the document's own strings: counted, never echoed.
+      note(path, `dropped ${unknown} key${unknown === 1 ? "" : "s"} columns does not take (count, space, separator, widths, spaces)`);
+    }
+    if (count === 1) {
+      if (Object.keys(c).length > 1) note(path, 'one column takes no other key: kept {"count": 1}');
+      return { count: 1 };
+    }
+    const out: Any = { count };
+    const gap = (v: Any): boolean => isFiniteNumber(v) && v >= 0;
+    if ("space" in c) {
+      if (gap(c.space)) out.space = c.space;
+      else if (isFiniteNumber(c.space)) {
+        out.space = 0;
+        note(`${path}/space`, "set a negative column gap to 0");
+      } else note(`${path}/space`, `dropped a column gap that is not a number: ${Schema.COLUMN_SPACE_DEFAULT}pt`);
+    }
+    if ("separator" in c) {
+      if (typeof c.separator !== "boolean") note(`${path}/separator`, "coerced the column separator to true or false");
+      if (phpTruthy(c.separator)) out.separator = true;
+    }
+    if (c.widths !== undefined && c.widths !== null) {
+      if (Array.isArray(c.widths) && c.widths.length === count && c.widths.every((w: Any) => isFiniteNumber(w) && w >= Schema.MIN_COLUMN_WIDTH)) out.widths = c.widths;
+      else note(`${path}/widths`, `dropped column widths that are not one number of at least ${Schema.MIN_COLUMN_WIDTH}pt per column: equal columns`);
+    }
+    if ("spaces" in c) {
+      if (out.widths !== undefined && !("space" in c) && Array.isArray(c.spaces) && c.spaces.length === count - 1 && c.spaces.every(gap)) out.spaces = c.spaces;
+      else note(`${path}/spaces`, "dropped column gaps that are not one number of 0 or more per gap, with widths and without space");
+    }
+    // In the agent's own order: a repair changes values, not the layout of the JSON.
+    return { ...Object.fromEntries(Object.keys(c).filter((k) => k in out).map((k) => [k, out[k]])), ...out };
+  }
+
+  /**
+   * What only the whole document can say about columns: each stretch's columns fit ITS text
+   * width, inherited ones included, and a column break sits in a stretch that has columns.
+   * Columns that do not fit become the nearest that do; nothing else moves, so no text is
+   * lost. Mirrors PHP `repairColumnsFit()`.
+   */
+  private repairColumnsFit(doc: Any): void {
+    const counts = new Map<number, number>();
+    let carried = isPlainObject(doc.page) ? doc.page.columns : undefined;
+    let i = 0;
+    for (const stretch of Schema.stretches(doc)) {
+      const at = stretch.break;
+      if (at !== null) i = at + 1;
+      const holder = at === null ? doc : doc.blocks[at];
+      const own = holder.page;
+      let columns = isPlainObject(own) && "columns" in own ? own.columns : carried;
+      if (isPlainObject(columns)) {
+        const fitted = fitColumns(columns, textTwips(stretch.doc));
+        if (fitted !== columns) {
+          this.notes.push({
+            path: at === null ? "/page/columns" : `/blocks/${at}/page/columns`,
+            message: `set columns to ${JSON.stringify(fitted)}: as given they do not fit the text width of ${phpRound(textWidth(stretch.doc) * 100) / 100}pt`,
+          });
+          holder.page = { ...(isPlainObject(own) ? own : {}), columns: fitted };
+          columns = fitted;
+        }
+      }
+      carried = columns;
+      for (const _ of stretch.blocks) counts.set(i++, columnCount(columns));
+    }
+    doc.blocks = (doc.blocks as Any[]).filter((block, n) => {
+      const keep = block?.type !== "columnBreak" || (counts.get(n) ?? 1) > 1;
+      if (!keep) this.notes.push({ path: `/blocks/${n}`, message: "dropped a columnBreak: its stretch has one column" });
+      return keep;
+    });
   }
 
   /** A page colour or frame that would not validate goes, with the reason: guessing one is not repair. */
@@ -164,7 +362,17 @@ export class Repairer {
       delete page.background;
       this.notes.push({ path: `${path}/page/background`, message: "removed background from the break: a document has one page colour" });
     }
-    out.page = isPlainObject(page) ? this.repairPageDecoration(page, `${path}/page`) : page;
+    if (isPlainObject(page) && "start" in page) {
+      const { start, ...rest } = page as Any;
+      if (!(Schema.SECTION_STARTS as readonly Any[]).includes(start)) {
+        page = rest;
+        this.notes.push({ path: `${path}/page/start`, message: "removed a start that is not nextPage or continuous: the break starts a new page" });
+      } else if (start === "continuous" && Object.keys(rest).some(needsNewPage)) {
+        page = rest;
+        this.notes.push({ path: `${path}/page/start`, message: "removed start continuous: the break changes more than columns, so it starts a new page and keeps every change" });
+      }
+    }
+    out.page = isPlainObject(page) ? this.repairPage(page, `${path}/page`) : page;
     return out;
   }
 
@@ -248,11 +456,11 @@ export class Repairer {
         if (level < 1) level = 1;
         if (level > Schema.MAX_HEADING_LEVEL) level = Schema.MAX_HEADING_LEVEL;
         block.level = level;
-        block.runs = this.repairRuns(block.runs, `${path}/runs`);
+        block.runs = this.repairRuns(runsOf(block), `${path}/runs`);
         break;
       }
       case "paragraph":
-        block.runs = this.repairRuns(block.runs, `${path}/runs`);
+        block.runs = this.repairRuns(runsOf(block), `${path}/runs`);
         if (block.align !== undefined && !(Schema.ALIGNMENTS as readonly string[]).includes(block.align)) {
           delete block.align;
         }
@@ -299,6 +507,16 @@ export class Repairer {
 
       case "pageBreak":
         return this.repairPageBreak(block, path);
+
+      case "columnBreak":
+        if (this.context !== "body" || !/^\/blocks\/\d+$/.test(path)) {
+          this.notes.push({ path, message: "dropped a columnBreak: it goes at the top level of the body, not in a quote or a table cell" });
+          return null;
+        }
+        return { type: "columnBreak" };
+
+      case "toc":
+        return this.repairToc(block, path);
 
       case "hr":
         break;
@@ -379,6 +597,7 @@ export class Repairer {
           delete run[key];
         }
       }
+      this.repairRunMarks(run, `${path}/${i}`);
       out.push(run);
     }
     return out;
@@ -395,6 +614,11 @@ export class Repairer {
   private repairFootnoteRun(input: Any, path: string): Record<string, unknown>[] {
     const { footnote, ...run } = input as Any;
     let note: Any = footnote;
+    for (const key of ["bookmark", "field"]) {
+      if (run[key] === undefined) continue;
+      delete run[key];
+      this.notes.push({ path: `${path}/${key}`, message: `dropped ${key} from a footnote mark` });
+    }
     const out: Record<string, unknown>[] = [];
     const typed = scalarText(run.text);
     if (typed !== null && typed !== "") {
@@ -430,7 +654,7 @@ export class Repairer {
     const at = `${path}/footnote/blocks`;
     this.context = "footnote";
     try {
-      blocks = this.dropRefusedInFootnote(this.repairBlocks(blocks, at), at);
+      blocks = this.dropRefused(this.repairBlocks(blocks, at), at);
     } finally {
       this.context = "body";
     }
@@ -445,24 +669,26 @@ export class Repairer {
     return out;
   }
 
-  /** A footnote's blocks without what a footnote cannot hold (`Schema.FOOTNOTE_REFUSED_TYPES`), at any depth, each drop noted. */
-  private dropRefusedInFootnote(blocks: Record<string, unknown>[], path: string): Record<string, unknown>[] {
+  /** A footnote's or a band's blocks without what it cannot hold, at any depth, each drop noted. */
+  private dropRefused(blocks: Record<string, unknown>[], path: string): Record<string, unknown>[] {
     const out: Record<string, unknown>[] = [];
     blocks.forEach((block: Any, i: number) => {
       const at = `${path}/${i}`;
       const type = block?.type;
-      if ((Schema.FOOTNOTE_REFUSED_TYPES as readonly string[]).includes(type)) {
-        this.notes.push({ path: at, message: `Dropped a ${type} block: a footnote cannot hold one.` });
+      const band = this.context === "band";
+      if (((band ? Schema.BAND_REFUSED_TYPES : Schema.FOOTNOTE_REFUSED_TYPES) as readonly string[]).includes(type)) {
+        const message = band ? `dropped a ${type} block: a header or footer cannot hold one` : `Dropped a ${type} block: a footnote cannot hold one.`;
+        this.notes.push({ path: at, message });
         return;
       }
       if (type === "quote" && Array.isArray(block.blocks)) {
-        block.blocks = this.dropRefusedInFootnote(block.blocks, `${at}/blocks`);
+        block.blocks = this.dropRefused(block.blocks, `${at}/blocks`);
       }
       if (type === "table" && Array.isArray(block.rows)) {
         block.rows.forEach((row: Any, r: number) => {
           (Array.isArray(row?.cells) ? row.cells : []).forEach((cell: Any, c: number) => {
             if (Array.isArray(cell?.blocks)) {
-              cell.blocks = this.dropRefusedInFootnote(cell.blocks, `${at}/rows/${r}/cells/${c}/blocks`);
+              cell.blocks = this.dropRefused(cell.blocks, `${at}/rows/${r}/cells/${c}/blocks`);
             }
           });
         });
@@ -481,7 +707,7 @@ export class Repairer {
         continue;
       }
       if (!isPlainObject(item)) continue;
-      item.runs = this.repairRuns(item.runs, `${path}/${i}/runs`);
+      item.runs = this.repairRuns(runsOf(item), `${path}/${i}/runs`);
       if (item.children !== undefined) {
         const children = this.repairListItems(item.children, `${path}/${i}/children`);
         if (children.length > 0) item.children = children;

@@ -9,7 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Bookmarks, internal links, body fields and a table of contents.** `run.bookmark` names a place and `run.link: "#name"` jumps to it; `run.field` is one field token (`{page}`, `{date:yyyy-MM-dd}` ...) as a live Word field in body text; `{"type": "toc", "levels": 2}` is a table of contents Word fills in when the file opens. All four are written as PHP writes them, read back to the same model, validated and repaired. A TOC whose end is missing, one in a table cell or a quote, and fields that do not balance inside a paragraph read as their text and are counted in `unrepresented` as `structure-not-recovered`. `describe()` gains a `Bookmarks:` line. See AGENTS.md. **Consumer action:** none to keep working.
+- `describe()` says what PHP's says: a `Page header: n blocks (...)` line for each `{blocks}` band, and `Not represented (...)` with what `read()` could not keep. **Consumer action:** none, unless you compare the whole text.
 - **`page.background` and `page.border`: a page colour and a frame around the page.** `background` is a hex colour behind every page; `border` is `{width, style, color, offset}`, as PHP and Python have had it. Both are read back, a `pageBreak.page` may carry a `border` of its own (`{"style": "none"}` removes it), and the validation codes and messages are PHP's. **Consumer action:** none.
+
+- **`templateParts`: write onto a letterhead.** `toBytes(doc, { template, templateParts: ["styles", "headers", "footers", "page"] })` carries the template's own headers and footers byte for byte, with their images and links, and its page size and margins. The document's own values win. `templateFirstPageOnly: true` keeps the letterhead on page one. A part that could fetch, run or point outside the package (a linked image, an embedded object, an SVG, an `INCLUDEPICTURE` field, a DOCTYPE) is refused with `TemplateException`, as in PHP. Default: the styles and theme only, as before. **Consumer action:** none.
+- **`{blocks}` headers and footers are read back.** What `toBytes()` writes from `page.header: {blocks}` now reads as those blocks, and so does a Word letterhead with a logo, a table or several paragraphs; what blocks cannot hold (a linked or VML picture, a chart) is counted in `unrepresented` at `/page/header` or `/page/footer`. **Consumer action:** none; see the breaking note under *Changed*.
+
+- **Text columns, column breaks and continuous breaks.** `page.columns` (on the document or a break) is `{count, space?, separator?, widths?, spaces?}`; a `{"type": "columnBreak"}` block moves on to the next column; `pageBreak.page.start: "continuous"` changes columns on the same page. Written, read back, validated and repaired as PHP does, with its codes: `columns_invalid`, `columns_count_exceeded`, `columns_space_invalid`, `columns_width_invalid`, `columns_too_wide`, `section_start_invalid`, `section_continuous_invalid`, `column_break_nested`, `column_break_outside_columns`. Tables, charts and images lay out against the narrowest column, and `describe()` gains a `Columns:` line. See AGENTS.md "Columns". **Consumer action:** none to keep working.
+
+### Changed
+
+- **BREAKING: `link: "#name"` without a bookmark of that name (ignoring case) is invalid**, with `code: "bookmark_unknown"`. It used to be written as an external link that went nowhere. **Consumer action:** put `"bookmark": "name"` on the run to jump to, or run `validateAndRepair()`, which drops the link and keeps its text.
+- **BREAKING: `read()` drops an internal link to a bookmark the document does not hold**, in every format, keeps its text and counts it in `unrepresented` as kind `link`. The .odt, .rtf and .doc readers read no bookmarks, so every internal link from those formats goes. **Consumer action:** if you used those links, read the `link` count and add them again with a `bookmark` on the target.
+- **BREAKING: `read()` returns a `toc` block and `field` / `bookmark` runs** where it used to return Word's cached entries and values as plain text. **Consumer action:** if you reject unknown block types or join runs yourself, allow them; a field's `text` is still the value Word showed.
+- `describe()`'s word count includes the title and code blocks, as PHP's does. **Consumer action:** none, unless you store the number.
+- **BREAKING: `read()` returns columns and continuous section breaks instead of dropping them.** `page.columns` appears, a continuous section reads as a `pageBreak` whose `page.start` is `"continuous"`, and a column break in a section with columns splits its paragraph around a `columnBreak` block. **Consumer action:** if you treat every `pageBreak` as a new page, check `page.start`; if you reject unknown block types, allow `columnBreak`.
+- **BREAKING: `page.columns` and `pageBreak.page.start` are validated.** Both used to be ignored. **Consumer action:** run `validateAndRepair()` and branch on `code`.
+- `validateAndRepair()` drops a chart or page break from a `{blocks}` header or footer, as PHP does, instead of leaving the document invalid. **Consumer action:** none.
+- `describe()`'s "Layout not preserved" line lists what it counts in PHP's new words. **Consumer action:** none, unless you match that text.
+- Dev: fancy-conformance `^0.64.0` (was `^0.45.0`); no row is skipped. Test-only.
+- **BREAKING: `read()` returns a header or footer of more than one line, or with a picture, as `{blocks: [...]}`** instead of flattening its text into `left` / `center` / `right`. **Consumer action:** if you read `page.header.left`, check for `page.header.blocks` first. A one-line header reads as before.
 
 ### Security
 
@@ -17,7 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `validateAndRepair()` keeps the text of `{"type": "paragraph", "text": "..."}` (a heading and a list item too) as a run, as PHP does; it used to leave the block empty. **Consumer action:** none.
 - **Element nesting past 257 levels is refused in every part of a `.docx`**, as PHP and Python refuse it, and as the ODT parser here already did: a part nested 258 deep is treated as malformed instead of being walked. **Consumer action:** none; no Word file nests that deep.
+- **`mc:AlternateContent` reads one branch, and never drops its text.** The first `mc:Choice` this package understands, else `mc:Fallback`; a choice it does not understand and that has no fallback is read as its text and counted in `unrepresented` as `shape`. Its text used to be read twice or not at all, depending on where it stood. **Consumer action:** none; read a document again if it may have lost or doubled such text.
+- **Text the reader dropped in silence is kept:** text after a page break in the same paragraph, the shown value of a `w:fldSimple` field, and text inside inline wrappers the reader does not know. **Consumer action:** none.
 
 ## [0.18.0] - 2026-12-22
 

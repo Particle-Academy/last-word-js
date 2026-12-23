@@ -55,6 +55,8 @@ function blockToMarkdown(block: Any): string | null {
     case "hr":
       return "---";
     case "pageBreak":
+    case "columnBreak":
+    case "toc":
       return null; // no GFM equivalent
     default:
       return null;
@@ -143,6 +145,7 @@ function inline(runs: Run[]): string {
 
 function runToMarkdown(run: Run): string {
   if (typeof run?.text !== "string") return "";
+  if (run.text === "") return ""; // a bookmark's point, or a field nobody has filled in
   let s = run.code ? codeSpan(run.text) : escapeText(run.text);
   if (run.bold) s = `**${s}**`;
   if (run.italic) s = `*${s}*`;

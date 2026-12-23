@@ -35,7 +35,7 @@ describe("describe (vector 6)", () => {
         { type: "code", text: "not counted at all" },
       ],
     });
-    expect(summary).toContain("Words: 5");
+    expect(summary).toContain("Words: 10");
   });
 
   it("defaults the title to Untitled", () => {

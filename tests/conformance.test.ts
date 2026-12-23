@@ -111,9 +111,6 @@ function footnotesPart(doc: unknown): unknown {
  * A row's whole input (fancy-conformance 0.41.0): `{doc, template?, options?}`.
  * `template` is ITSELF a document model, written with toBytes() and passed as
  * the template write option; `options` are further write options, as given.
- * This engine has no `templateParts` / `templateFirstPageOnly` (PHP 0.13.0 /
- * 0.16.0), so it ignores those as it ignores any unknown option -- the rows
- * that need them are in NODE_SKIPS below, each with its reason.
  */
 type RowInput = { doc: unknown; template?: unknown; options?: Record<string, unknown> };
 
@@ -296,23 +293,7 @@ const INPUT_EXTRACTORS: Record<string, (input: RowInput) => unknown> = {
  * FAIL: a row that starts passing fails the build until it is taken off this
  * list, so the list can only shrink.
  */
-const TEMPLATE_PARTS =
-  "needs templateParts (PHP 0.13.0, last-word#5): this engine takes a template's styles and theme only, never its " +
-  "header/footer section, so templateFirstPageOnly (PHP 0.16.0) has nothing to act on";
-const BLOCKS_BAND =
-  "reads a {blocks} header/footer (PHP 0.14.0, last-word#6) back; this engine WRITES one (CC-fancy-0039) " +
-  "but its reader does not yet return a band's blocks";
-const NODE_SKIPS: Record<string, string> = {
-  "0054-template-letterhead-every-page": TEMPLATE_PARTS,
-  "0055-template-first-page-only-false": TEMPLATE_PARTS,
-  "0056-template-first-page-only": TEMPLATE_PARTS,
-  "0057-template-first-page-only-later-pages": TEMPLATE_PARTS,
-  "0058-template-first-page-only-uses-its-first-part": TEMPLATE_PARTS,
-  "0059-template-first-page-only-document-first-wins": TEMPLATE_PARTS,
-  "0060-read-back-template-first-page-only": TEMPLATE_PARTS,
-  "0064-read-back-first-and-even": BLOCKS_BAND,
-  "0065-fixpoint-first-and-even-bands": BLOCKS_BAND,
-};
+const NODE_SKIPS: Record<string, string> = {};
 
 const EXTRACTORS: Record<string, (doc: unknown) => unknown> = {
   runProps: (doc) =>
@@ -425,16 +406,7 @@ describe("fancy-conformance: last-word/docx-constructs", () => {
       const row = byId.get(id);
       expect(row, `NODE_SKIPS names ${id}, which is not in the table`).toBeDefined();
       expect(reason.trim(), `${id}: a skip without a reason`).not.toBe("");
-      // A template skip must be a row that carries a template; a blocks-band
-      // skip a row whose document has a {blocks} band. Nothing else may hide here.
-      const input = row!.input as RowInput;
-      if (reason === TEMPLATE_PARTS) expect(input.template, `${id} is skipped for templateParts but has no template`).toBeDefined();
-      else expect(JSON.stringify((input.doc as { page?: unknown }).page ?? {}), `${id} is skipped for a {blocks} band but has none`).toContain('"blocks"');
     }
-    // 0.41.0's rows, 26 of them: the skips are a minority, and the rest run.
-    const added = cases.filter((c) => c.id >= "0054" && c.id < "0080");
-    expect(added.length).toBe(26);
-    expect(added.filter((c) => !(c.id in NODE_SKIPS)).length).toBe(17);
   });
 
   it("the extractors discriminate — a wrong document fails its own row", () => {

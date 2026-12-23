@@ -1,7 +1,13 @@
 import { decodePart, partIsRefused } from "../reader/part-xml";
-import { unzipSync } from "../zip";
 import { TemplateException } from "../exceptions";
+import { SourceArchive } from "../zip/source-archive";
+import { SECTION_KINDS, TemplateSection } from "./template-section";
 
+/** What `templateParts` may name. `styles` brings the theme with it. */
+export type TemplatePartName = "styles" | "headers" | "footers" | "page";
+export const TEMPLATE_PARTS: readonly TemplatePartName[] = ["styles", "headers", "footers", "page"];
+/** The parts taken when none are named: the look alone. */
+const DEFAULT_PARTS: readonly TemplatePartName[] = ["styles"];
 
 /**
  * A `.dotx` / `.docx` opened for the parts that carry its LOOK.
@@ -28,8 +34,8 @@ import { TemplateException } from "../exceptions";
  *
  *   - **`word/numbering.xml`.** `document.xml` references `w:numId`s this
  *     package's numbering part defines; a template's would repoint every list.
- *   - **`w:sectPr`** — page size, margins, headers, footers. It lives in
- *     `document.xml`, which the writer owns.
+ *   - **`w:sectPr`** — page size, margins, headers and footers — unless asked for with
+ *     `templateParts`: see `TemplateSection`.
  *   - **`word/settings.xml`** — mostly `w:rsid` revision junk, which would make
  *     output depend on a template's editing history.
  *
@@ -42,9 +48,10 @@ import { TemplateException } from "../exceptions";
  */
 export class DocxTemplate {
   private constructor(
-    private readonly stylesXml: string,
+    private readonly stylesXml: string | null,
     private readonly themeXml: string | null,
     private readonly ids: ReadonlySet<string>,
+    private readonly letterhead: TemplateSection | null = null,
   ) {}
 
   /**
@@ -53,11 +60,18 @@ export class DocxTemplate {
    * Refuses rather than degrading. Falling back to the built-in look reproduces
    * the exact complaint this feature answers — a document that silently comes
    * out in the wrong style, with nothing said.
+   *
+   * `parts` is a subset of `TEMPLATE_PARTS`: `styles` (with the theme), `headers`,
+   * `footers` and `page`, the last three being the template's SECTION, its letterhead.
+   * The template's body is never taken. `firstPageOnly` carries its header and footer as
+   * the FIRST page's only. Both checked here: a typo such as `header` would otherwise
+   * quietly produce a document without the letterhead.
    */
-  static open(bytes: Uint8Array): DocxTemplate {
-    let parts: Record<string, Uint8Array>;
+  static open(bytes: Uint8Array, wanted: unknown = DEFAULT_PARTS, firstPageOnly = false): DocxTemplate {
+    const parts = partNames(wanted);
+    let zip: SourceArchive;
     try {
-      parts = unzipSync(bytes);
+      zip = SourceArchive.open(bytes);
     } catch (cause) {
       throw new TemplateException(
         "The template is not a readable .dotx/.docx package (it did not open as a zip).",
@@ -65,21 +79,25 @@ export class DocxTemplate {
       );
     }
 
-    const styles = parts["word/styles.xml"];
-    if (styles === undefined || styles.length === 0) {
+    const kinds = SECTION_KINDS.filter((kind) => parts.has(`${kind}s`));
+    const section = kinds.length > 0 || parts.has("page") ? TemplateSection.from(zip, kinds, parts.has("page"), firstPageOnly) : null;
+    if (!parts.has("styles")) return new DocxTemplate(null, null, new Set(), section);
+
+    const styles = zip.read("word/styles.xml");
+    if (styles === null || styles.length === 0) {
       throw new TemplateException(
         "The template has no word/styles.xml, so it defines no styles to bind to.",
       );
     }
 
     const stylesXml = decodePart(styles);
-    const theme = parts["word/theme/theme1.xml"];
-    const themeXml = theme === undefined || theme.length === 0 ? null : decodePart(theme);
+    const theme = zip.read("word/theme/theme1.xml");
+    const themeXml = theme === null || theme.length === 0 ? null : decodePart(theme);
 
     // These parts are copied into the output unchanged, so they get the refusal a
     // read part gets: a Word package never legitimately carries a DOCTYPE.
     for (const [what, xml] of [["styles", styles], ["theme", theme]] as const) {
-      if (xml !== undefined && xml.length > 0 && partIsRefused(xml)) {
+      if (xml !== null && xml.length > 0 && partIsRefused(xml)) {
         throw new TemplateException(`The template's ${what} part declares a DOCTYPE, which is refused.`);
       }
     }
@@ -88,7 +106,18 @@ export class DocxTemplate {
       stylesXml,
       themeXml,
       idsIn(stylesXml),
+      section,
     );
+  }
+
+  /** Whether the template's styles (and theme) were taken. */
+  hasStyles(): boolean {
+    return this.stylesXml !== null;
+  }
+
+  /** The template's section (letterhead), or null when no section part was asked for. */
+  section(): TemplateSection | null {
+    return this.letterhead;
   }
 
   /** The template's `word/theme/theme1.xml`, or null when it ships none. */
@@ -114,17 +143,28 @@ export class DocxTemplate {
    * else's file we touch, the better.
    */
   stylesWith(styleXml: string): string {
-    if (styleXml === "") return this.stylesXml;
+    const styles = this.stylesXml ?? "";
+    if (styleXml === "") return styles;
 
-    const close = this.stylesXml.lastIndexOf("</w:styles>");
+    const close = styles.lastIndexOf("</w:styles>");
     if (close === -1) {
       throw new TemplateException(
         "The template's word/styles.xml has no closing </w:styles> element.",
       );
     }
 
-    return this.stylesXml.slice(0, close) + styleXml + this.stylesXml.slice(close);
+    return styles.slice(0, close) + styleXml + styles.slice(close);
   }
+}
+
+function partNames(wanted: unknown): Set<string> {
+  if (!Array.isArray(wanted) || wanted.length === 0) {
+    throw new TemplateException(`templateParts must be a non-empty list of: ${TEMPLATE_PARTS.join(", ")}.`);
+  }
+  if (!wanted.every((part) => (TEMPLATE_PARTS as readonly unknown[]).includes(part))) {
+    throw new TemplateException(`templateParts may name only: ${TEMPLATE_PARTS.join(", ")}.`);
+  }
+  return new Set(wanted as string[]);
 }
 
 /**

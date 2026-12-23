@@ -53,6 +53,42 @@ export function scanAttributes(tag: string, at: number): [name: string, raw: str
   return out;
 }
 
+/**
+ * The namespace prefixes in scope at an element. An element that declares any holds only
+ * its own and points at its parent's, so a part of many declarations costs what it says
+ * and a lookup costs the nesting, which is capped.
+ */
+export class NamespaceScope {
+  constructor(
+    private readonly outer: NamespaceScope | null = null,
+    private readonly own: ReadonlyMap<string, string> = new Map(),
+  ) {}
+
+  /** The scope inside a start tag with these attributes: this one, unless they declare a namespace. */
+  inside(attrs: Iterable<readonly [string, string]>): NamespaceScope {
+    let own: Map<string, string> | null = null;
+    for (const [key, value] of attrs) {
+      if (key === "xmlns" || key.startsWith("xmlns:")) (own ??= new Map()).set(key === "xmlns" ? "" : key.slice(6), value);
+    }
+    return own === null ? this : new NamespaceScope(this, own);
+  }
+
+  /** The namespace a prefix ("" for none) names, or undefined. */
+  get(prefix: string): string | undefined {
+    for (let scope: NamespaceScope | null = this; scope !== null; scope = scope.outer) {
+      const ns = scope.own.get(prefix);
+      if (ns !== undefined) return ns;
+    }
+    return undefined;
+  }
+
+  /** The namespace of a qualified element name. */
+  of(name: string): string | undefined {
+    const colon = name.indexOf(":");
+    return this.get(colon < 0 ? "" : name.slice(0, colon));
+  }
+}
+
 const UTF8 = new TextDecoder();
 
 /** The encoding a part is written in, or null when this port cannot decode it. */

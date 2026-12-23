@@ -53,7 +53,8 @@ export function normal(value: Any): Any {
 /** The errors a feature owns: the ones with a `code`, or at a path `only` takes. */
 export function errorsOf(errors: Any[], only?: RegExp): Any[] {
   return errors
-    .map((e) => ({ ...e, path: pointer(e.path) }))
+    // A message may name another place in the document, in each engine's own path form.
+    .map((e) => ({ ...e, path: pointer(e.path), message: String(e.message).replace(/\b(?:blocks|page)(?:\[\d+\]|\.[a-zA-Z]+)+/g, pointer) }))
     .filter((e) => e.code !== undefined || (only !== undefined && only.test(e.path)));
 }
 
@@ -84,7 +85,14 @@ export function sameFiles(cases: { name: string; doc: Any; options?: Any; read?:
   const files = cases.map((c, i) => {
     expect(written[i].error, c.name).toBeUndefined();
     const ours = Agent.toBytes(c.doc, c.options);
-    expect(partsOf(ours), c.name).toEqual(partsOf(unb64(written[i].bytes)));
+    const [mine, theirs] = [partsOf(ours), partsOf(unb64(written[i].bytes))];
+    expect(Object.keys(mine), c.name).toEqual(Object.keys(theirs));
+    // Around the first difference, not the whole part: the parts are one long line.
+    for (const name of Object.keys(theirs)) {
+      const at = [...mine[name]!].findIndex((ch, n) => ch !== theirs[name]![n]);
+      const from = Math.max(0, (at < 0 ? Math.min(mine[name]!.length, theirs[name]!.length) : at) - 80);
+      if (mine[name] !== theirs[name]) expect(mine[name]!.slice(from, from + 220), `${c.name}: ${name}`).toBe(theirs[name]!.slice(from, from + 220));
+    }
     return ours;
   });
   sameReads(cases.map((c, i) => ({ name: c.name, bytes: files[i]!, options: c.read })));

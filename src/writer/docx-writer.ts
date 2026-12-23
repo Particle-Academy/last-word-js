@@ -6,10 +6,13 @@
 
 import { Xml } from "../helpers/xml";
 import { DocxTemplate } from "./docx-template";
+import { TEMPLATE_MEDIA, type TemplatePage, type TemplatePart, type TemplateSection } from "./template-section";
 import { parseDataUrl, sniffImageSize } from "../helpers/image-size";
-import type { Block, Doc, ListItem, Run } from "../schema/types";
+import type { Block, Doc, FieldToken, ListItem, Run } from "../schema/types";
 import { Schema, type Stretch } from "../schema/schema";
+import { allRuns, foldCase } from "../schema/run-walk";
 import { zipSync, type ZipFile } from "../zip";
+import { columnCount, columnGeometry, columnTextTwips } from "../schema/columns";
 import { isPlainObject } from "../util";
 import { DEFAULT_ASPECT, chartSpec, chartTitle } from "../helpers/chart";
 import { chartRelsXml, chartXml, workbookParts } from "./chart-part";
@@ -48,15 +51,6 @@ const REL_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/rel
 
 /** The mark that opens a footnote's own text: Word's FootnoteReference-styled w:footnoteRef. Shared with PHP. */
 const FOOTNOTE_MARK = `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>`;
-
-/**
- * Block types a footnote's blocks refuse, at any depth (`Schema.FOOTNOTE_REFUSED_TYPES`):
- * validation refuses them, and unvalidated they are written as nothing.
- */
-const FOOTNOTE_REFUSED_TYPES: readonly string[] = ["chart", "pageBreak", "portable"];
-
-/** Block types a `{blocks}` band skips, at any depth (`Schema.BAND_REFUSED_TYPES`). */
-const BAND_REFUSED_TYPES: readonly string[] = ["chart", "pageBreak", "portable"];
 
 /** A run carrying a `footnote` key, as PHP's `array_key_exists('footnote', $run)`. */
 function isFootnoteRun(run: unknown): boolean {
@@ -192,6 +186,9 @@ const BAND_SLOTS = [
  */
 const LATER_PART_NUMBER = 5;
 
+/** One kind's band parts by reference type: the relationship id of each. */
+type Slots = Partial<Record<BandType, string>>;
+
 /** A section break's dedicated paragraph takes as little of the page it ends as Word allows. */
 const SECTION_PARAGRAPH = `<w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/><w:rPr><w:sz w:val="2"/></w:rPr>`;
 
@@ -260,25 +257,41 @@ interface PageGeometry {
   /** The header / footer distances (`w:pgMar` header / footer), in twips. */
   header: number;
   footer: number;
+  /** From a template only: the model has no field for it. */
+  gutter: number;
 }
 
-/** Page size, margins and the header / footer distances, in twips. */
-export function pageGeometry(page: Any): PageGeometry {
-  const size = typeof page?.size === "string" ? page.size.toLowerCase() : "letter";
-  let [w, h] = PAGE_SIZES[size] ?? PAGE_SIZES.letter!;
+/**
+ * Page size, margins and the header / footer distances, in twips. `base` is a template's
+ * page (templateParts `page`): what the document does not set comes from it. Mirrors PHP
+ * `pageGeometry()`.
+ */
+export function pageGeometry(page: Any, base: TemplatePage | null = null): PageGeometry {
+  let w: number;
+  let h: number;
+  let baseLandscape = false;
+  if (typeof page?.size === "string" || base === null || base.w === null || base.h === null) {
+    const size = typeof page?.size === "string" ? page.size.toLowerCase() : "letter";
+    [w, h] = (Object.prototype.hasOwnProperty.call(PAGE_SIZES, size) ? PAGE_SIZES[size] : undefined) ?? PAGE_SIZES.letter!;
+  } else {
+    // The template's own shape, held portrait so orientation applies to it as to a named size.
+    [w, h] = [Math.min(base.w, base.h), Math.max(base.w, base.h)];
+    baseLandscape = base.landscape || base.w > base.h;
+  }
 
-  const orientation = page?.orientation === "landscape" ? "landscape" : "portrait";
+  const orientation =
+    page?.orientation === "landscape" || page?.orientation === "portrait" ? page.orientation : baseLandscape ? "landscape" : "portrait";
   // Swapping the axes without w:orient gives a page that is the right shape
   // and prints portrait. Both are required.
   if (orientation === "landscape") [w, h] = [h, w];
 
-  const side = (k: string): number => twips(page?.margins?.[k]) ?? 1440;
+  const side = (k: "top" | "right" | "bottom" | "left"): number => twips(page?.margins?.[k]) ?? base?.[k] ?? 1440;
   // The header / footer distances are `margins.header` / `margins.footer`
   // (Word keeps them on w:pgMar too). Unsigned in OOXML (ST_TwipsMeasure): an
   // unvalidated negative is 0. Mirrors PHP `pageGeometry()`.
-  const distance = (k: string): number => {
+  const distance = (k: "header" | "footer"): number => {
     const own = twips(page?.margins?.[k]);
-    return own !== null ? Math.max(0, own) : 720;
+    return own !== null ? Math.max(0, own) : (base?.[k] ?? 720);
   };
 
   return {
@@ -291,6 +304,7 @@ export function pageGeometry(page: Any): PageGeometry {
     orientation,
     header: distance("header"),
     footer: distance("footer"),
+    gutter: base?.gutter ?? 0,
   };
 }
 
@@ -316,6 +330,47 @@ function pageBordersXml(doc: unknown, page: PageGeometry): string {
     edges += `<w:${edge} w:val="${frame.style}" w:sz="${sz}" w:space="${space}" w:color="${normalizeHex(frame.color)}"/>`;
   }
   return `<w:pgBorders w:offsetFrom="${fromPage ? "page" : "text"}">${edges}</w:pgBorders>`;
+}
+
+/**
+ * A stretch's `w:cols` and the width, in twips, its blocks lay out against (the narrowest
+ * column). Nothing for one column, so a document without columns writes the bytes it always
+ * did. Widths that do not fit the page actually written (a template's, which validation
+ * never saw) are scaled down to fit it. Mirrors PHP `columnsXml()`.
+ */
+function columnsXml(columns: unknown, width: number): [string, number] {
+  const count = columnCount(columns);
+  if (!isPlainObject(columns) || count === 1) return ["", width];
+  const c = columns as Any;
+  const tw = (pt: number): number => Math.max(0, Math.round(pt * 20));
+  const sep = c.separator === true ? ` w:sep="1"` : "";
+  const open = `<w:cols w:num="${count}"${sep} w:space="${tw(isNum(c.space) ? c.space : Schema.COLUMN_SPACE_DEFAULT)}"`;
+  if (!Array.isArray(c.widths) || c.widths.length !== count) return [`${open}/>`, columnTextTwips(c, width)];
+  const g = columnGeometry(c, width / 20);
+  let widths = g.widths.map(tw);
+  let gaps = g.spaces.map(tw);
+  const total = [...widths, ...gaps].reduce((a, b) => a + b, 0);
+  if (total > width && total > 0) {
+    const f = width / total;
+    widths = widths.map((w) => Math.max(1, Math.floor(w * f)));
+    gaps = gaps.map((w) => Math.floor(w * f));
+  }
+  const cols = widths.map((w, i) => `<w:col w:w="${w}"${gaps[i] !== undefined ? ` w:space="${gaps[i]}"` : ""}/>`).join("");
+  return [`${open} w:equalWidth="0">${cols}</w:cols>`, Math.max(1, Math.min(...widths))];
+}
+
+/** A toc block's levels: its own when valid, else the default. */
+function tocLevelsOf(block: Any): number {
+  const { levels } = block;
+  return Number.isInteger(levels) && levels >= 1 && levels <= Schema.MAX_HEADING_LEVEL ? levels : Schema.TOC_LEVELS_DEFAULT;
+}
+
+/** Runs as the plain text a toc entry shows for a heading. A footnote mark is nothing. */
+function plainRunText(runs: unknown): string {
+  const text = (Array.isArray(runs) ? runs : [])
+    .filter((run: Any) => isPlainObject(run) && !isFootnoteRun(run as Run) && typeof run.text === "string")
+    .map((run: Any) => run.text as string);
+  return text.join("").replace(/\r\n|[\n\t]/g, " ");
 }
 
 interface Slot {
@@ -425,6 +480,7 @@ export class DocxWriter {
   private hyperlinkIds = new Map<string, string>();
   private media: MediaFile[] = [];
   private drawingId = 0;
+  private drawingIdOffset = 0;
   /** Chart parts queued for the archive, in chart order (chart N is index N-1). */
   private charts: { xml: string; rels: string; workbook: [string, string][] }[] = [];
   /** Twips between the page margins; set from `page` before any block renders. */
@@ -493,17 +549,21 @@ export class DocxWriter {
   /** A `{blocks}` band's OWN relationships, part name => rels, written as `word/_rels/{name}.xml.rels`. */
   private bandRels = new Map<string, Rel[]>();
 
-  /**
-   * `{blocks}` bands placed by `bandPart()` and rendered after the body, in the order
-   * PHP renders them, with the text width and section number of the stretch that set them.
-   */
-  private deferredBands: { name: string; kind: BandKind; blocks: Block[]; contentWidth: number; fieldSection: string }[] = [];
+  /** The last `w:bookmarkStart` id written. */
+  private bookmarkId = 0;
 
-  /**
-   * The next NUMBERED relationship id. Counted over the numbered rels only: the
-   * band rels (rIdHeader1 / rIdFooter1) are named, and counting them shifted
-   * every hyperlink and image id two places away from the PHP engine's.
-   */
+  /** The document's bookmarks by folded name: Word resolves an anchor ignoring case, LibreOffice does not. */
+  private bookmarkNames = new Map<string, string>();
+
+  /** Each toc's levels, in order, and the deepest: the headings a `_Toc` bookmark is written for. */
+  private tocBlocks: number[] = [];
+  private tocLevels = 0;
+  private tocHeadings: { level: number; text: string; name: string }[] = [];
+
+  /** The kinds the first stretch takes from the template's section: their parts and media are carried. */
+  private templateKinds: BandKind[] = [];
+
+  /** The next NUMBERED relationship id: the bands' own (rIdHeader1 / rIdFooter1) are named, and not counted. */
   private nextRelId(): string {
     return `rId${this.rels.filter((r) => /^rId\d+$/.test(r.id)).length + 1}`;
   }
@@ -559,11 +619,14 @@ export class DocxWriter {
    * document write different bytes: `1` for PAGE, NUMPAGES and SECTIONPAGES, the
    * section's number for SECTION; the author and the title for AUTHOR and TITLE (empty without
    * one); and no result run at all for DATE, TIME and FILENAME. Mirrors PHP
-   * `DocxWriter::fieldRuns()`.
+   * `DocxWriter::fieldRuns()`. A body field run passes its own text as `cached`, and that
+   * is written instead.
    */
-  private fieldRuns(name: string, instruction: string, open: string): string {
+  private fieldRuns(name: string, instruction: string, open: string, cached: string | null = null): string {
     const result =
-      name === "page" || name === "pages" || name === "sectionpages"
+      cached !== null
+        ? cached
+        : name === "page" || name === "pages" || name === "sectionpages"
         ? "1"
         : name === "section"
           ? this.fieldSection
@@ -629,49 +692,107 @@ export class DocxWriter {
   }
 
   /**
-   * The document's own header and footer slots, for every stretch: parts by slot,
-   * their relationships, `w:evenAndOddHeaders`, and each section's `w:titlePg` and
-   * references -- default, first, even within a kind, header before footer. Mirrors PHP
-   * `buildDocumentXml()`, less its template precedence. Every stretch's parts before
-   * any reference: a later stretch's even band turns even-and-odd on everywhere.
+   * word/document.xml: every stretch's body first, then the bands, so media, drawing and
+   * footnote numbers run body first, then each section's `w:sectPr` around the bodies.
+   * Mirrors PHP `buildDocumentXml()`.
    */
-  private buildBands(stretches: Stretch[], geometry: PageGeometry[]): { references: string; titlePg: boolean }[] {
+  private documentXml(doc: Doc): string {
+    const section = this.template?.section() ?? null;
+    const stretches = Schema.stretches(doc);
+    // Table grids are laid out against the section's content width, so it has
+    // to be known before any block renders. Carrying 9360 as a literal silently
+    // gives a document with narrowed margins a table that does not match its page.
+    const geometry = stretches.map((stretch) => pageGeometry(stretch.doc.page, section?.page ?? null));
+    const columns = stretches.map((stretch, k) => {
+      const page = geometry[k]!;
+      return columnsXml((stretch.doc.page as Any)?.columns, page.w - page.left - page.right);
+    });
+    const bodies = stretches.map((stretch, k) => {
+      // In columns, a block is laid out against the narrowest column it may land in.
+      this.contentWidth = columns[k]![1];
+      return this.renderBlocks(stretch.blocks as Block[], {});
+    }).map((xml) => (this.tocBlocks.length === 0 ? xml : xml.replace(/<lastword:toc n="(\d+)"\/>/g, (_, n: string) => this.tocXml(this.tocBlocks[Number(n)]!))));
+
     this.bands = [];
+    this.templateKinds = [];
     this.bandPartAt = new Map();
     this.blankPart = {};
     this.nextPart = { header: LATER_PART_NUMBER, footer: LATER_PART_NUMBER };
-    const own = stretches.map((stretch, k) => {
+    // Every stretch's own parts before any w:sectPr: a later stretch's even band turns
+    // even-and-odd on for the whole document.
+    const bands = stretches.map((stretch, k) => {
       const page = geometry[k]!;
       this.contentWidth = page.w - page.left - page.right;
       this.fieldSection = String(k + 1);
-      return this.stretchBands(stretch, k);
+      const own = this.stretchBands(stretch, k, section);
+      if (k === 0) this.templateKinds = own.kinds;
+      return own;
     });
-    this.evenAndOdd = own.some((o) => o.header.even !== undefined || o.footer.even !== undefined);
+
+    // On when the document has a first (even) band of its own, or a carried template part
+    // needs it. A section has its own w:titlePg; even-and-odd is the document's.
+    const carries = (k: number, type: BandType): boolean =>
+      bands[k]!.kinds.some((kind) => section!.references(kind).some((r) => r.type === type));
+    const has = (k: number, type: BandType): boolean => bands[k]!.own.header[type] !== undefined || bands[k]!.own.footer[type] !== undefined;
+    const titlePg = bands.map((_, k) => (k === 0 && section?.titlePg === true && carries(k, "first")) || has(k, "first"));
+    this.evenAndOdd = bands.some((_, k) => (section?.evenAndOdd === true && carries(k, "even")) || has(k, "even"));
+
     const seen: Record<BandKind, Set<BandType>> = { header: new Set(), footer: new Set() };
-    return own.map((o, k) => {
-      const titlePg = o.header.first !== undefined || o.footer.first !== undefined;
-      return { references: this.sectionReferences(k, o, titlePg, seen), titlePg };
+    const last = stretches.length - 1;
+    let body = "";
+    stretches.forEach((stretch, k) => {
+      const page = geometry[k]!;
+      const references = this.sectionReferences(k, bands[k]!, titlePg[k]!, seen, section);
+      const continuous = k > 0 && (stretch.doc.page as Any)?.start === "continuous";
+      const sectPr = this.sectPr(page, references + (continuous ? `<w:type w:val="continuous"/>` : ""), titlePg[k]!, pageBordersXml(stretch.doc, page) + columns[k]![0]);
+      if (k < last) {
+        body += `${bodies[k]}<w:p><w:pPr>${SECTION_PARAGRAPH}${sectPr}</w:pPr></w:p>`;
+      } else {
+        // A last section with nothing in it still needs a paragraph to be a page.
+        body += (k > 0 && bodies[k] === "" ? "<w:p/>" : bodies[k]) + sectPr;
+      }
     });
+
+    this.background = hex(isPlainObject(doc.page) ? (doc.page as Any).background : null);
+    return (
+      Xml.declaration() +
+      `<w:document xmlns:w="${NS_W}" xmlns:r="${NS_R}" xmlns:wp="${NS_WP}" xmlns:a="${NS_A}" xmlns:pic="${NS_PIC}">` +
+      (this.background !== null ? `<w:background w:color="${this.background}"/>` : "") +
+      `<w:body>${body}</w:body></w:document>`
+    );
   }
 
   /**
    * One stretch's own parts, kind -> reference type -> rId, in slot order, header before
-   * footer. An empty first or even band (`{"blocks": []}`, or a band with no text) blanks
-   * that page when the kind has a default band, and is nothing otherwise. A `{blocks}`
-   * band with content (PHP 0.14.0, last-word#6) gets its part here and its content
-   * after the body (see `bandPart()`).
+   * footer, and the kinds it takes from the template's section. An empty first or even
+   * band (`{"blocks": []}`, or a band with no text) blanks that page when the kind has a
+   * default band, and is nothing otherwise.
+   *
+   * Precedence (last-word#5): a kind the document gives a band of its own is the
+   * document's, ALL of it. A kind it leaves unset is the template's, when asked for.
+   * Under templateFirstPageOnly the template's part gives way only to a `firstHeader` of
+   * the document's own. A later stretch keeps the template's kind only while nothing has
+   * named that band, even an empty one. Mirrors PHP `stretchBands()`.
    */
-  private stretchBands(stretch: Stretch, k: number): Record<BandKind, Partial<Record<BandType, string>>> {
+  private stretchBands(stretch: Stretch, k: number, section: TemplateSection | null): { own: Record<BandKind, Slots>; kinds: BandKind[] } {
     const pageSpec: Any = isPlainObject(stretch.doc.page) ? stretch.doc.page : {};
-    const own: Record<BandKind, Partial<Record<BandType, string>>> = { header: {}, footer: {} };
+    const own: Record<BandKind, Slots> = { header: {}, footer: {} };
+    const kinds: BandKind[] = [];
     for (const kind of ["header", "footer"] as const) {
       for (const [type, n] of BAND_SLOTS) {
         const key = type === "default" ? kind : `${type}${capitalise(kind)}`;
         const name = this.bandPart(k, kind, n, type, pageSpec[key], stretch.origins[key] ?? key, own[kind].default !== undefined);
         if (name !== null) own[kind][type] = `rId${capitalise(name)}`;
       }
+      if (section === null || !section.has(kind)) continue;
+      const none = Object.keys(own[kind]).length === 0;
+      if (k === 0) {
+        if (section.firstPageOnly ? own[kind].first === undefined : none) kinds.push(kind);
+      } else if (!section.firstPageOnly && this.templateKinds.includes(kind) && none && (pageSpec[kind] ?? null) === null) {
+        kinds.push(kind);
+      }
     }
-    return own;
+    return { own, kinds };
   }
 
   /**
@@ -691,34 +812,22 @@ export class DocxWriter {
     const name = `${kind}${k === 0 ? n : this.nextPart[kind]}`;
     const rawBlocks = isPlainObject(raw) && Object.prototype.hasOwnProperty.call(raw, "blocks") ? (raw as Any).blocks : undefined;
     let xml: string | null;
-    if (Array.isArray(rawBlocks) && rawBlocks.length > 0) {
-      // A `{blocks}` band (PHP 0.14.0, last-word#6). Its content renders AFTER the
-      // body, as PHP's does, so the media it holds are numbered after the body's;
-      // the part and its relationship are placed now, in slot order.
-      this.deferredBands.push({ name, kind, blocks: rawBlocks as Block[], contentWidth: this.contentWidth, fieldSection: this.fieldSection });
-      xml = "";
-    } else if (rawBlocks !== undefined) {
-      xml = null; // the blocks form, asking for nothing: never the one-line form
+    if (rawBlocks !== undefined) {
+      // The blocks form (last-word#6); asking for nothing, never the one-line form.
+      xml = Array.isArray(rawBlocks) && rawBlocks.length > 0 ? this.blocksBandXml(name, kind, rawBlocks as Block[]) : null;
     } else {
       const spec = band(raw);
       xml = spec !== null ? this.bandXml(kind, spec) : null;
     }
     if (xml === null) {
-      const blocks = isPlainObject(raw) ? (raw as Any).blocks : undefined;
-      const asksForNothing = (isPlainObject(raw) || Array.isArray(raw)) && !(Array.isArray(blocks) && blocks.length > 0);
-      if (type === "default" || !asksForNothing || !hasDefault) return null;
+      if (type === "default" || !(isPlainObject(raw) || Array.isArray(raw)) || !hasDefault) return null;
       if (k > 0) return this.blankPartFor(kind);
       xml = DocxWriter.blankBandXml(kind);
     }
     if (k > 0) this.nextPart[kind]++;
-    this.addBand(name, kind, xml);
+    this.bands.push({ name, kind, xml });
     this.bandPartAt.set(at, name);
     return name;
-  }
-
-  private addBand(name: string, kind: BandKind, xml: string): void {
-    this.bands.push({ name, kind, xml });
-    this.rels.push({ id: `rId${capitalise(name)}`, type: `${REL_BASE}/${kind}`, target: `${name}.xml`, external: false });
   }
 
   /** The part a later stretch points at when it shows no band of this kind. */
@@ -726,7 +835,7 @@ export class DocxWriter {
     let name = this.blankPart[kind];
     if (name === undefined) {
       name = `${kind}${this.nextPart[kind]++}`;
-      this.addBand(name, kind, DocxWriter.blankBandXml(kind));
+      this.bands.push({ name, kind, xml: DocxWriter.blankBandXml(kind) });
       this.blankPart[kind] = name;
     }
     return name;
@@ -735,34 +844,60 @@ export class DocxWriter {
   /**
    * One w:sectPr's references. With a switch on, a kind with no part for those pages
    * references its default there, so a footer is never lost from page one by adding a
-   * first-page header. In a later section Word inherits any reference it leaves out from
-   * the section before, so a band that stretch does not show has to be blanked out loud.
+   * first-page header. A template's own kind keeps its own references, in its own order,
+   * and is filled only when the switch is not the template's. In a later section Word
+   * inherits any reference it leaves out from the section before, so a band that stretch
+   * does not show has to be blanked out loud. Mirrors PHP `sectionReferences()`.
    */
-  private sectionReferences(k: number, own: Record<BandKind, Partial<Record<BandType, string>>>, titlePg: boolean, seen: Record<BandKind, Set<BandType>>): string {
+  private sectionReferences(
+    k: number,
+    bands: { own: Record<BandKind, Slots>; kinds: BandKind[] },
+    titlePg: boolean,
+    seen: Record<BandKind, Set<BandType>>,
+    section: TemplateSection | null,
+  ): string {
     const active: Record<BandType, boolean> = { default: true, first: titlePg, even: this.evenAndOdd };
     let references = "";
     for (const kind of ["header", "footer"] as const) {
-      const slots = { ...own[kind] };
-      if (titlePg && slots.first === undefined && slots.default !== undefined) slots.first = slots.default;
-      if (this.evenAndOdd && slots.even === undefined && slots.default !== undefined) slots.even = slots.default;
-      for (const [type] of BAND_SLOTS) {
-        if (k > 0 && active[type] && slots[type] === undefined && seen[kind].has(type)) {
-          slots[type] = `rId${capitalise(this.blankPartFor(kind))}`;
+      const write = (type: BandType, rId: string): void => {
+        references += `<w:${kind}Reference w:type="${type}" r:id="${rId}"/>`;
+      };
+      const blank = (slots: Slots): BandType[] => {
+        const types = BAND_SLOTS.map(([type]) => type).filter((t) => k > 0 && active[t] && slots[t] === undefined && seen[kind].has(t));
+        for (const type of types) slots[type] = `rId${capitalise(this.blankPartFor(kind))}`;
+        return types;
+      };
+      const theirs = section !== null && bands.kinds.includes(kind) ? section.references(kind) : [];
+      const slots: Slots = {};
+      if (theirs.length > 0 && !section!.firstPageOnly) {
+        for (const { type, rId } of theirs) {
+          if (k > 0 && type === "first") continue; // never inherited, a template's included
+          write(type, rId);
+          slots[type] = rId;
         }
-      }
-      for (const [type] of BAND_SLOTS) {
-        if (slots[type] !== undefined) {
-          references += `<w:${kind}Reference w:type="${type}" r:id="${slots[type]}"/>`;
-          seen[kind].add(type);
+        for (const [type, set] of [["first", k === 0 && section!.titlePg], ["even", section!.evenAndOdd]] as const) {
+          if (active[type] && !set && slots[type] === undefined && slots.default !== undefined) {
+            slots[type] = slots.default;
+            write(type, slots.default);
+          }
         }
+        for (const type of blank(slots)) write(type, slots[type]!);
+      } else {
+        Object.assign(slots, bands.own[kind]);
+        for (const { type, rId } of theirs) slots[type] ??= rId;
+        if (titlePg && slots.first === undefined && slots.default !== undefined) slots.first = slots.default;
+        if (this.evenAndOdd && slots.even === undefined && slots.default !== undefined) slots.even = slots.default;
+        blank(slots);
+        for (const [type] of BAND_SLOTS) if (slots[type] !== undefined) write(type, slots[type]!);
       }
+      for (const type of Object.keys(slots) as BandType[]) seen[kind].add(type);
     }
     return references;
   }
 
   /** settings.xml is written only when something needs it: even/odd headers, or footnotes. */
   private hasSettings(): boolean {
-    return this.background !== null || this.evenAndOdd || this.footnotes.length > 0;
+    return this.background !== null || this.evenAndOdd || this.footnotes.length > 0 || this.tocBlocks.length > 0;
   }
 
   /**
@@ -785,7 +920,10 @@ export class DocxWriter {
     }
     this.hyperlinkIds = new Map();
     this.media = [];
+    // Drawing ids are unique across the package, the template's letterhead parts
+    // included, so ours start above the largest it uses.
     this.drawingId = 0;
+    this.drawingIdOffset = this.template?.section()?.maxDrawingId ?? 0;
     this.charts = [];
     this.footnotes = [];
     this.footnoteRels = [];
@@ -793,7 +931,15 @@ export class DocxWriter {
     this.inFootnote = false;
     this.inBand = false;
     this.bandRels = new Map();
-    this.deferredBands = [];
+    this.bookmarkId = 0;
+    this.bookmarkNames = new Map();
+    for (const { run, where } of allRuns(doc)) {
+      if (where !== "body" || !Schema.isBookmarkName(run.bookmark) || this.bookmarkNames.has(foldCase(run.bookmark))) continue;
+      this.bookmarkNames.set(foldCase(run.bookmark), run.bookmark);
+    }
+    this.tocBlocks = [];
+    this.tocHeadings = [];
+    this.tocLevels = Math.max(0, ...(doc.blocks as Any[]).filter((b) => b?.type === "toc").map(tocLevelsOf));
 
     // meta.author (PHP 0.16.0) is dc:creator, beside the title in the core
     // part; a document with neither writes no core part, as before. Both are
@@ -805,46 +951,7 @@ export class DocxWriter {
     this.fieldAuthor = author ?? "";
     this.fieldTitle = typeof doc.title === "string" ? doc.title : "";
 
-    // Running headers / footers: built before any block, so their rels sit after
-    // styles/numbering/theme and before every hyperlink and image -- the order
-    // the PHP engine writes them in.
-    const stretches = Schema.stretches(doc);
-    const geometry = stretches.map((stretch) => pageGeometry(stretch.doc.page));
-    const sections = this.buildBands(stretches, geometry);
-
-    // Table grids are laid out against the section's content width, so it has
-    // to be known before any block renders. Carrying 9360 as a literal — which
-    // all three engines did — silently gives a document with narrowed margins
-    // a table that no longer matches its own page.
-    let body = "";
-    const last = stretches.length - 1;
-    stretches.forEach((stretch, k) => {
-      const page = geometry[k]!;
-      this.contentWidth = page.w - page.left - page.right;
-      const rendered = this.renderBlocks(stretch.blocks as Block[], {});
-      const sectPr = this.sectPr(page, sections[k]!.references, sections[k]!.titlePg, pageBordersXml(stretch.doc, page));
-      if (k < last) {
-        body += `${rendered}<w:p><w:pPr>${SECTION_PARAGRAPH}${sectPr}</w:pPr></w:p>`;
-      } else {
-        // A last section with nothing in it still needs a paragraph to be a page.
-        body += (k > 0 && rendered === "" ? "<w:p/>" : rendered) + sectPr;
-      }
-    });
-    // `{blocks}` bands, after the body as PHP renders them, so media and drawing
-    // numbers run body first.
-    for (const job of this.deferredBands) {
-      this.contentWidth = job.contentWidth;
-      this.fieldSection = job.fieldSection;
-      const xml = this.blocksBandXml(job.name, job.kind, job.blocks);
-      const entry = this.bands.find((b) => b.name === job.name);
-      if (entry !== undefined) entry.xml = xml;
-    }
-    this.background = hex(isPlainObject(doc.page) ? (doc.page as Any).background : null);
-    const documentXml =
-      Xml.declaration() +
-      `<w:document xmlns:w="${NS_W}" xmlns:r="${NS_R}" xmlns:wp="${NS_WP}" xmlns:a="${NS_A}" xmlns:pic="${NS_PIC}">` +
-      (this.background !== null ? `<w:background w:color="${this.background}"/>` : "") +
-      `<w:body>${body}</w:body></w:document>`;
+    const documentXml = this.documentXml(doc);
 
     const files: ZipFile[] = [
       { name: "[Content_Types].xml", data: encode(this.contentTypesXml(hasCore)) },
@@ -871,6 +978,12 @@ export class DocxWriter {
         files.push({ name: `word/_rels/${b.name}.xml.rels`, data: encode(this.relsXml(rels)) });
       }
     }
+    // The template's letterhead parts, byte for byte, each followed by its own
+    // regenerated relationships (last-word#5).
+    for (const [name, part] of this.templateParts()) {
+      files.push({ name, data: part.xml });
+      if (part.rels !== null) files.push({ name: `word/_rels/${name.slice("word/".length)}.rels`, data: encode(part.rels) });
+    }
     if (this.footnotes.length > 0) {
       files.push({ name: "word/footnotes.xml", data: encode(this.footnotesXml()) });
       if (this.footnoteRels.length > 0) {
@@ -881,6 +994,7 @@ export class DocxWriter {
     for (const m of this.media) {
       files.push({ name: `word/media/${m.name}`, data: m.bytes });
     }
+    for (const [name, data] of this.templateMedia()) files.push({ name, data });
     this.charts.forEach((chart, i) => {
       const n = i + 1;
       files.push(
@@ -907,10 +1021,10 @@ export class DocxWriter {
       // single two-row table in Word, with the first table's column grid
       // imposed on the second. PHP and Python have always done this; the port
       // did not, and its own reference document has adjacent tables.
-      if (this.inBand && BAND_REFUSED_TYPES.includes(type)) {
+      if (this.inBand && (Schema.BAND_REFUSED_TYPES as readonly string[]).includes(type)) {
         continue; // validation refuses these in a band; unvalidated, they are nothing
       }
-      if (this.inFootnote && FOOTNOTE_REFUSED_TYPES.includes(type)) {
+      if (this.inFootnote && (Schema.FOOTNOTE_REFUSED_TYPES as readonly string[]).includes(type)) {
         continue; // validation refuses these in a footnote; unvalidated, they are nothing
       }
       if (type === "table" && prevWasTable) out += `<w:p/>`;
@@ -927,7 +1041,7 @@ export class DocxWriter {
         // that, a section label that needed spacing or alignment had to be a
         // bold paragraph impersonating a heading — and so appeared in no
         // navigation pane and no table of contents.
-        return this.paragraph(this.pPr(block, `Heading${clampLevel(block.level)}`), this.renderRuns(block.runs ?? []));
+        return this.paragraph(this.pPr(block, `Heading${clampLevel(block.level)}`), this.headingRuns(block));
       case "paragraph":
         return this.paragraph(this.pPr(block, ctx.paragraphStyle ?? null), this.renderRuns(block.runs ?? []));
       case "list":
@@ -944,6 +1058,11 @@ export class DocxWriter {
         return this.renderChart(block);
       case "pageBreak":
         return `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`;
+      case "columnBreak":
+        return `<w:p><w:r><w:br w:type="column"/></w:r></w:p>`;
+      case "toc":
+        // Raw markup no escaped text can contain, replaced once every heading is known.
+        return `<lastword:toc n="${this.tocBlocks.push(tocLevelsOf(block)) - 1}"/>`;
       case "hr":
         return (
           `<w:p><w:pPr><w:pBdr>` +
@@ -953,6 +1072,48 @@ export class DocxWriter {
       default:
         return "";
     }
+  }
+
+  /** A heading's runs, inside the `_Toc` bookmark a table of contents links to when one lists it. */
+  private headingRuns(block: Any): string {
+    const level = clampLevel(block.level);
+    const runs = this.renderRuns(block.runs ?? []);
+    const text = phpTrim(plainRunText(block.runs));
+    if (level > this.tocLevels || text === "" || this.inBand || this.inFootnote) return runs;
+    const name = `_Toc${this.tocHeadings.length + 1}`;
+    this.tocHeadings.push({ level, text, name });
+    return this.bookmarked(name, runs);
+  }
+
+  private bookmarked(name: string, xml: string): string {
+    const id = ++this.bookmarkId;
+    return `<w:bookmarkStart w:id="${id}" w:name="${Xml.attr(name)}"/>${xml}<w:bookmarkEnd w:id="${id}"/>`;
+  }
+
+  /**
+   * A table of contents: one `TOC \o "1-n" \h \z \u` field, its instruction built from the
+   * validated level alone. Its cached result is a link per listed heading, indented by level,
+   * with no page numbers, because the writer does not paginate: `w:dirty` and the settings'
+   * `w:updateFields` have Word rebuild it when the file opens. Mirrors PHP `tocXml()`.
+   */
+  private tocXml(levels: number): string {
+    const begin =
+      `<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r>` +
+      `<w:r><w:instrText xml:space="preserve"> TOC \\o "1-${levels}" \\h \\z \\u </w:instrText></w:r>` +
+      `<w:r><w:fldChar w:fldCharType="separate"/></w:r>`;
+    const end = `<w:r><w:fldChar w:fldCharType="end"/></w:r>`;
+    const entries = this.tocHeadings.filter((h) => h.level <= levels);
+    if (entries.length === 0) return `<w:p>${begin}${end}</w:p>`;
+    return entries
+      .map((entry, i) => {
+        const indent = (entry.level - 1) * 240;
+        return (
+          `<w:p><w:pPr><w:spacing w:after="60"/>${indent > 0 ? `<w:ind w:left="${indent}"/>` : ""}</w:pPr>${i === 0 ? begin : ""}` +
+          `<w:hyperlink w:anchor="${entry.name}" w:history="1"><w:r><w:t xml:space="preserve">${Xml.text(entry.text)}</w:t></w:r></w:hyperlink>` +
+          `${i === entries.length - 1 ? end : ""}</w:p>`
+        );
+      })
+      .join("");
   }
 
   private paragraph(pPr: string, runs: string): string {
@@ -1019,12 +1180,18 @@ export class DocxWriter {
         continue;
       }
       if (typeof run?.text !== "string") continue;
+      let xml = this.renderRun(run, Boolean(run.link));
       if (run.link) {
-        const rid = this.hyperlinkRel(run.link);
-        out += `<w:hyperlink r:id="${rid}" w:history="1">${this.renderRun(run, true)}</w:hyperlink>`;
-      } else {
-        out += this.renderRun(run, false);
+        const target = run.link.startsWith("#") ? run.link.slice(1) : null;
+        // An internal link is an anchor, with no relationship; validation has checked it exists.
+        const to = Schema.isBookmarkName(target)
+          ? `w:anchor="${Xml.attr(this.bookmarkNames.get(foldCase(target)) ?? target)}"`
+          : `r:id="${this.hyperlinkRel(run.link)}"`;
+        xml = `<w:hyperlink ${to} w:history="1">${xml}</w:hyperlink>`;
       }
+      // A bookmark spans its run, link and all; an empty run makes it a point.
+      if (Schema.isBookmarkName(run.bookmark) && !this.inBand && !this.inFootnote) xml = this.bookmarked(run.bookmark, xml);
+      out += xml;
     }
     return out;
   }
@@ -1071,6 +1238,12 @@ export class DocxWriter {
     // colors; the reader maps both back to `highlight`.
     rPr += shadingXml(run.highlight);
     const pr = rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`;
+
+    // A run's `field`: one allow-listed token as a live field, its text the cached result.
+    if (Schema.isFieldToken(run.field)) {
+      const token = Schema.splitFieldTokens(run.field)[0] as FieldToken;
+      return this.fieldRuns(token.name, token.instruction, `<w:r>${pr}`, run.text !== "" ? run.text : null);
+    }
 
     // In a `{blocks}` band (PHP 0.14.0, last-word#6) the field tokens are live
     // fields, as in a band's slots: complex fields, every piece in this run's
@@ -1191,6 +1364,7 @@ export class DocxWriter {
       `<w:settings xmlns:w="${NS_W}">` +
       (this.background !== null ? `<w:displayBackgroundShape/>` : "") +
       (this.evenAndOdd ? `<w:evenAndOddHeaders/>` : "") +
+      (this.tocBlocks.length > 0 ? `<w:updateFields w:val="true"/>` : "") +
       (this.footnotes.length > 0 ? `<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>` : "") +
       `</w:settings>`
     );
@@ -1365,7 +1539,8 @@ export class DocxWriter {
     const cx = Math.max(1, Math.round(width * EMU_PER_PX));
     const cy = Math.max(1, Math.round(height * EMU_PER_PX));
 
-    const id = ++this.drawingId;
+    const n = ++this.drawingId;
+    const id = this.drawingIdOffset + n;
     const alt = typeof block.alt === "string" ? block.alt : "";
     const descr = alt === "" ? "" : ` descr="${Xml.attr(alt)}"`;
 
@@ -1374,11 +1549,11 @@ export class DocxWriter {
       `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
       `<wp:extent cx="${cx}" cy="${cy}"/>` +
       `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
-      `<wp:docPr id="${id}" name="Picture ${id}"${descr}/>` +
+      `<wp:docPr id="${id}" name="Picture ${n}"${descr}/>` +
       `<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
       `<a:graphic><a:graphicData uri="${NS_PIC}">` +
       `<pic:pic>` +
-      `<pic:nvPicPr><pic:cNvPr id="${id}" name="Picture ${id}"${descr}/><pic:cNvPicPr/></pic:nvPicPr>` +
+      `<pic:nvPicPr><pic:cNvPr id="${n}" name="Picture ${n}"${descr}/><pic:cNvPicPr/></pic:nvPicPr>` +
       `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
       `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
       `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
@@ -1414,7 +1589,7 @@ export class DocxWriter {
       `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
       `<wp:extent cx="${cx}" cy="${cy}"/>` +
       `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
-      `<wp:docPr id="${CHART_DOCPR_BASE + n}" name="Chart ${n}"${descr}/>` +
+      `<wp:docPr id="${this.drawingIdOffset + CHART_DOCPR_BASE + n}" name="Chart ${n}"${descr}/>` +
       `<wp:cNvGraphicFramePr/>` +
       `<a:graphic><a:graphicData uri="${NS_C}">` +
       `<c:chart xmlns:c="${NS_C}" r:id="${rid}"/>` +
@@ -1452,15 +1627,31 @@ export class DocxWriter {
 
   // ── Parts ─────────────────────────────────────────────────────────────────
 
-  private sectPr(page: PageGeometry, references: string, titlePg: boolean, borders: string): string {
+  /** The parts carried from the template's section, output path => part. A kind the document replaced is not included. */
+  private templateParts(): [string, TemplatePart][] {
+    const section = this.template?.section();
+    return section ? this.templateKinds.flatMap((kind) => [...section.parts(kind)]) : [];
+  }
+
+  /** The media those parts reference, by number so the entry order is fixed. */
+  private templateMedia(): [string, Uint8Array][] {
+    const section = this.template?.section();
+    if (!section) return [];
+    const all = new Map(this.templateKinds.flatMap((kind) => [...section.media(kind)]));
+    const number = (path: string): number => Number(/template(\d+)/.exec(path)?.[1] ?? 0);
+    return [...all].sort((a, b) => number(a[0]) - number(b[0]));
+  }
+
+  /** `before` is the references, then `w:type`; `after` is what follows `w:pgMar`: the page border, then `w:cols`. */
+  private sectPr(page: PageGeometry, before: string, titlePg: boolean, after: string): string {
     const orient = page.orientation === "landscape" ? ` w:orient="landscape"` : "";
     // References FIRST: the schema orders them before w:pgSz. CT_SectPr is a
     // sequence, and w:titlePg comes after w:pgMar.
     return (
-      `<w:sectPr>${references}<w:pgSz w:w="${page.w}" w:h="${page.h}"${orient}/>` +
+      `<w:sectPr>${before}<w:pgSz w:w="${page.w}" w:h="${page.h}"${orient}/>` +
       `<w:pgMar w:top="${page.top}" w:right="${page.right}" w:bottom="${page.bottom}" w:left="${page.left}"` +
-      ` w:header="${page.header}" w:footer="${page.footer}" w:gutter="0"/>` +
-      borders +
+      ` w:header="${page.header}" w:footer="${page.footer}" w:gutter="${page.gutter}"/>` +
+      after +
       (titlePg ? `<w:titlePg/>` : "") +
       `</w:sectPr>`
     );
@@ -1477,6 +1668,12 @@ export class DocxWriter {
     if (this.charts.length > 0) {
       defaults += `<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>`;
     }
+    // A Default per extension the template's media brings that ours do not cover: an
+    // image with no declared type is a package Word reports as unreadable content.
+    const theirs = new Set(this.templateMedia().map(([path]) => path.slice(path.lastIndexOf(".") + 1)));
+    for (const ext of [...theirs].filter((e) => !exts.includes(e)).sort()) {
+      defaults += `<Default Extension="${ext}" ContentType="${TEMPLATE_MEDIA[ext]}"/>`;
+    }
     let overrides =
       `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>` +
       `<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>` +
@@ -1491,6 +1688,10 @@ export class DocxWriter {
     }
     for (const b of this.bands) {
       overrides += `<Override PartName="/word/${b.name}.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${b.kind}+xml"/>`;
+    }
+    for (const [name] of this.templateParts()) {
+      const kind = name.startsWith("word/header") ? "header" : "footer";
+      overrides += `<Override PartName="/${name}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.${kind}+xml"/>`;
     }
     if (this.footnotes.length > 0) {
       overrides += `<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>`;
@@ -1550,6 +1751,13 @@ export class DocxWriter {
     if (this.footnotes.length > 0) {
       parts.push({ id: "rIdFootnotes", type: REL_FOOTNOTES, target: "footnotes.xml", external: false });
     }
+    for (const b of this.bands) {
+      parts.push({ id: `rId${capitalise(b.name)}`, type: `${REL_BASE}/${b.kind}`, target: `${b.name}.xml`, external: false });
+    }
+    for (const [name, part] of this.templateParts()) {
+      const kind = name.startsWith("word/header") ? "header" : "footer";
+      parts.push({ id: part.rId, type: `${REL_BASE}/${kind}`, target: name.slice("word/".length), external: false });
+    }
     return this.relsXml([
       ...this.rels.filter((r) => fixed.includes(r.type)),
       ...parts,
@@ -1584,7 +1792,7 @@ export class DocxWriter {
   private stylesXml(doc: Doc): string {
     const definitions = this.styleDefinitions(doc);
 
-    if (this.template !== undefined) {
+    if (this.template?.hasStyles() === true) {
       let missing = "";
       for (const [styleId, xml] of Object.entries(definitions)) {
         if (!this.template.defines(styleId)) missing += xml;

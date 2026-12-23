@@ -1,7 +1,9 @@
-import { isPlainObject } from "../util";
-import { Schema } from "./schema";
+import { isPlainObject, phpRound } from "../util";
+import { Schema, type Stretch } from "./schema";
 import type { ValidationError } from "./types";
+import { columnCount, columnsFit, isFiniteNumber, textTwips, textWidth } from "./columns";
 import { SUPPORTED_CHART_TYPES, pointValue } from "../helpers/chart";
+import { allRuns, foldCase } from "./run-walk";
 import { IMAGE_PREFIX, NamedImages } from "../writer/named-images";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -240,39 +242,13 @@ export function hasFootnote(run: Any): boolean {
   return isPlainObject(run) && Object.prototype.hasOwnProperty.call(run, "footnote") && (run as Any).footnote !== undefined;
 }
 
-/**
- * Every run, with its path, in a list of blocks: paragraphs, headings, list
- * items at any depth, table cells and quotes. Not into a footnote's own blocks.
- */
-export function eachRun(blocks: Any, path: string, visit: (run: Any, runPath: string) => void, depth = 0): void {
-  if (!Array.isArray(blocks) || depth > MAX_DEPTH) return;
-  blocks.forEach((block: Any, i: number) => {
-    if (!isPlainObject(block)) return;
-    const at = `${path}/${i}`;
-    const b = block as Any;
-    const runs = (list: Any, listPath: string): void => {
-      if (Array.isArray(list)) list.forEach((run: Any, r: number) => visit(run, `${listPath}/${r}`));
-    };
-    const items = (list: Any, listPath: string, d: number): void => {
-      if (!Array.isArray(list) || d > MAX_DEPTH) return;
-      list.forEach((item: Any, n: number) => {
-        if (!isPlainObject(item)) return;
-        runs((item as Any).runs, `${listPath}/${n}/runs`);
-        items((item as Any).children, `${listPath}/${n}/children`, d + 1);
-      });
-    };
-    if (b.type === "paragraph" || b.type === "heading") runs(b.runs, `${at}/runs`);
-    if (b.type === "list") items(b.items, `${at}/items`, depth + 1);
-    if (b.type === "quote") eachRun(b.blocks, `${at}/blocks`, visit, depth + 1);
-    if (b.type === "table" && Array.isArray(b.rows)) {
-      b.rows.forEach((row: Any, r: number) => {
-        if (!isPlainObject(row) || !Array.isArray((row as Any).cells)) return;
-        (row as Any).cells.forEach((cell: Any, c: number) => {
-          if (isPlainObject(cell)) eachRun((cell as Any).blocks, `${at}/rows/${r}/cells/${c}/blocks`, visit, depth + 1);
-        });
-      });
-    }
-  });
+function tooWide(count: number, width: number): string {
+  return `${count} columns and their gaps do not fit a text width of ${phpRound(width * 100) / 100}pt with every column at least ${Schema.MIN_COLUMN_WIDTH}pt`;
+}
+
+/** A page key a continuous break cannot change. */
+export function needsNewPage(key: string): boolean {
+  return (Schema.PAGE_BREAK_NEAR_MISS_KEYS as readonly string[]).includes(key) && !(Schema.CONTINUOUS_KEYS as readonly string[]).includes(key);
 }
 
 /** Liberal schema validator. Mirrors PHP `Schema\Validator`. */
@@ -287,6 +263,9 @@ export class Validator {
   /** The page each break's stretch sees, by the break's index. */
   private views = new Map<number, Any>();
 
+  /** A top-level block's index => how many columns its stretch has: where a columnBreak can go. */
+  private columnsAt = new Map<number, number>();
+
   /** Band image bytes so far, across the document's page and every break's: the limit is the document's. */
   private bandMedia = 0;
 
@@ -300,6 +279,7 @@ export class Validator {
   validate(doc: Any): ValidationError[] {
     this.context = "body";
     this.bandMedia = 0;
+    this.columnsAt = new Map();
     const errors: ValidationError[] = [];
     if (!isPlainObject(doc)) {
       return [err("/", "Doc must be a JSON object with a `blocks` array.")];
@@ -351,12 +331,164 @@ export class Validator {
     } else if (!Array.isArray(doc.blocks)) {
       errors.push(err("/blocks", "Doc blocks must be a JSON array."));
     } else {
-      doc.blocks.forEach((block: Any, i: number) => {
-        errors.push(...this.validateBlock(block, `/blocks/${i}`));
+      let i = 0;
+      for (const stretch of Schema.stretches(doc)) {
+        if (stretch.break !== null) {
+          i = stretch.break + 1;
+          errors.push(...this.validateInheritedColumns(stretch, doc));
+        }
+        const count = columnCount((stretch.doc.page as Any)?.columns);
+        for (const _ of stretch.blocks) this.columnsAt.set(i++, count);
+      }
+      doc.blocks.forEach((block: Any, n: number) => {
+        errors.push(...this.validateBlock(block, `/blocks/${n}`));
       });
+      this.validateBookmarks(doc, errors);
     }
 
     return errors;
+  }
+
+  /**
+   * What only the whole document can say: every body bookmark unique, ignoring case; at most
+   * `MAX_BOOKMARKS` of them and `MAX_TOCS` toc blocks; and every internal link naming one
+   * that exists. Mirrors PHP `validateBookmarks()`, messages included.
+   */
+  private validateBookmarks(doc: Any, errors: ValidationError[]): void {
+    if (doc.blocks.filter((b: Any) => b?.type === "toc").length > Schema.MAX_TOCS) {
+      errors.push(err("/blocks", `a document holds at most ${Schema.MAX_TOCS} toc blocks`));
+    }
+    const runs = allRuns(doc);
+    const seen = new Map<string, { name: string; path: string }>();
+    for (const { run, path, where } of runs) {
+      const name = run.bookmark;
+      if (where !== "body" || hasFootnote(run) || !Schema.isBookmarkName(name) || name.startsWith(Schema.BOOKMARK_RESERVED_PREFIX)) continue;
+      const first = seen.get(foldCase(name));
+      if (first === undefined) seen.set(foldCase(name), { name, path });
+      else errors.push(err(`${path}/bookmark`, `bookmark "${name}" is already used at ${first.path} (names are compared ignoring case, as Word does)`));
+    }
+    if (seen.size > Schema.MAX_BOOKMARKS) {
+      errors.push(err("/blocks", `a document holds at most ${Schema.MAX_BOOKMARKS} bookmarks (found ${seen.size})`));
+    }
+    for (const { run, path } of runs) {
+      if (typeof run.link !== "string" || !run.link.startsWith("#")) continue;
+      const target = run.link.slice(1);
+      if (!Schema.isBookmarkName(target)) {
+        errors.push(err(`${path}/link`, 'an internal link is "#" and a bookmark name: a letter, then letters, digits or _, at most 40 characters'));
+      } else if (!seen.has(foldCase(target))) {
+        const known = [...seen.values()].slice(0, 10).map((b) => b.name);
+        const list = known.length === 0 ? "none" : known.join(", ") + (seen.size > 10 ? ", ..." : "");
+        const message = `no bookmark named "${target}" in the document (bookmarks: ${list}); put "bookmark": "${target}" on the run to jump to`;
+        errors.push({ ...err(`${path}/link`, message), code: "bookmark_unknown" });
+      }
+    }
+  }
+
+  /** A table of contents: `levels` 1-6 when present, at the top level of the body only. */
+  private validateToc(block: Any, path: string): ValidationError[] {
+    const errors: ValidationError[] = [];
+    if ("levels" in block && (!Number.isInteger(block.levels) || block.levels < 1 || block.levels > Schema.MAX_HEADING_LEVEL)) {
+      errors.push(err(`${path}/levels`, `toc levels must be an integer from 1 to ${Schema.MAX_HEADING_LEVEL}`));
+    }
+    if (this.context === "body" && !/^\/blocks\/\d+$/.test(path)) {
+      errors.push(err(`${path}/type`, "a toc goes at the top level of the body, not in a quote or a table cell"));
+    }
+    return errors;
+  }
+
+  /** A run's `bookmark`: a name, not reserved, on a run of body text. Uniqueness is the document's. */
+  private validateBookmark(run: Any, path: string): ValidationError[] {
+    const bad = (message: string): ValidationError[] => [err(`${path}/bookmark`, message)];
+    if (hasFootnote(run)) return bad("a footnote mark cannot carry a bookmark; put it on the run before it");
+    if (this.context === "band") return bad("a bookmark goes in the body, not in a header or footer");
+    if (this.context === "footnote") return bad("a bookmark goes in the body, not in a footnote");
+    if (!Schema.isBookmarkName(run.bookmark)) return bad("a bookmark name is a letter, then letters, digits or _, at most 40 characters");
+    return run.bookmark.startsWith(Schema.BOOKMARK_RESERVED_PREFIX) ? bad(`bookmark names starting ${Schema.BOOKMARK_RESERVED_PREFIX} are reserved`) : [];
+  }
+
+  /** A run's `field`: exactly one field token, on a run of body text or a footnote. */
+  private validateField(run: Any, path: string): ValidationError[] {
+    const bad = (message: string): ValidationError[] => [err(`${path}/field`, message)];
+    if (hasFootnote(run)) return bad("a footnote mark cannot carry a field; put it on a run of its own");
+    if (this.context === "band") return bad('in a header or footer write the token in the text ("Page {page}"); field is for body text');
+    if (Schema.isFieldToken(run.field)) return [];
+    return bad("field must be exactly one field token: {page}, {pages}, {section}, {sectionpages}, {author}, {title}, {filename}, {date}, {time}, {date:FORMAT} or {time:FORMAT}");
+  }
+
+  /**
+   * A page's `columns`: a closed object, a whole `count`, a gap of 0 or more, `widths` (one
+   * per column) and `spaces` (with widths, instead of space, one per gap), all of it inside
+   * the text width of the page it is on. `view` null checks the shape alone. Codes and
+   * messages are PHP's (`Validator::validateColumns()`).
+   */
+  private validateColumns(columns: Any, view: Any, path: string): ValidationError[] {
+    const errors: ValidationError[] = [];
+    const bad = (where: string, message: string, code: string): ValidationError[] => {
+      errors.push({ ...err(where, message), code });
+      return errors;
+    };
+    if (!isPlainObject(columns) || Object.keys(columns).length === 0) {
+      return bad(path, "columns must be an object ({count, space?, separator?, widths?, spaces?})", "columns_invalid");
+    }
+    const c = columns as Any;
+    const unknown = Object.keys(c).filter((k) => !(Schema.COLUMNS_KEYS as readonly string[]).includes(k)).length;
+    if (unknown > 0) {
+      // The keys are the document's own strings: counted, never echoed.
+      return bad(path, `columns takes only count, space, separator, widths and spaces (${unknown} other key${unknown === 1 ? "" : "s"})`, "columns_invalid");
+    }
+    const { count } = c;
+    if (!Number.isInteger(count) || count < 1) {
+      return bad(`${path}/count`, `columns count must be a whole number from 1 to ${Schema.MAX_COLUMNS}`, "columns_invalid");
+    }
+    if (count > Schema.MAX_COLUMNS) return bad(`${path}/count`, `columns count is at most ${Schema.MAX_COLUMNS}, as in Word`, "columns_count_exceeded");
+    if (count === 1) return Object.keys(c).length > 1 ? bad(path, 'one column takes no other key: {"count": 1}', "columns_invalid") : errors;
+
+    const gap = (v: Any): boolean => isFiniteNumber(v) && v >= 0;
+    if ("separator" in c && typeof c.separator !== "boolean") bad(`${path}/separator`, "columns separator must be true or false", "columns_invalid");
+    if ("space" in c && !gap(c.space)) bad(`${path}/space`, "columns space is the points between columns: a number, 0 or more", "columns_space_invalid");
+    const widths = c.widths ?? null;
+    if ("spaces" in c) {
+      if (widths === null) bad(`${path}/spaces`, "columns spaces go with widths; for equal columns use space", "columns_invalid");
+      else if ("space" in c) bad(`${path}/spaces`, "columns takes space or spaces, not both", "columns_invalid");
+      else if (!Array.isArray(c.spaces) || c.spaces.length !== count - 1) {
+        bad(`${path}/spaces`, `columns spaces must list ${count - 1} gaps, one after each column but the last`, "columns_space_invalid");
+      } else {
+        const k = c.spaces.findIndex((v: Any) => !gap(v));
+        if (k >= 0) bad(`${path}/spaces/${k}`, "a column gap is a number of points, 0 or more", "columns_space_invalid");
+      }
+    }
+    if (widths !== null) {
+      if (!Array.isArray(widths) || widths.length !== count) {
+        bad(`${path}/widths`, `columns widths must list ${count} widths, one per column`, "columns_width_invalid");
+      } else {
+        const k = widths.findIndex((w: Any) => !isFiniteNumber(w) || w < Schema.MIN_COLUMN_WIDTH);
+        if (k >= 0) bad(`${path}/widths/${k}`, `a column width is a number of points, at least ${Schema.MIN_COLUMN_WIDTH}`, "columns_width_invalid");
+      }
+    }
+    if (view !== null && errors.length === 0 && !columnsFit(c, textTwips(view))) bad(path, tooWide(count, textWidth(view)), "columns_too_wide");
+    return errors;
+  }
+
+  /** Columns a stretch takes from before its break are checked against ITS page, which may be narrower. */
+  private validateInheritedColumns(stretch: Stretch, doc: Any): ValidationError[] {
+    const own = doc.blocks[stretch.break!].page;
+    const columns = (stretch.doc.page as Any)?.columns;
+    if ((isPlainObject(own) && "columns" in own) || !isPlainObject(columns)) return [];
+    if (this.validateColumns(columns, null, "x").length > 0) return []; // its own page reports what is wrong with it
+    if (columnsFit(columns, textTwips(stretch.doc))) return [];
+    const message = `the columns this break carries on from before it: ${tooWide(columnCount(columns), textWidth(stretch.doc))}; set columns on this break`;
+    return [{ path: `/blocks/${stretch.break}/page/columns`, message, code: "columns_too_wide" }];
+  }
+
+  /** A column break: top level of the body only, in a stretch that has columns. */
+  private validateColumnBreak(path: string): ValidationError[] {
+    const m = this.context === "body" ? /^\/blocks\/(\d+)$/.exec(path) : null;
+    if (m === null) {
+      return [{ ...err(`${path}/type`, "a columnBreak goes at the top level of the body, not in a quote or a table cell"), code: "column_break_nested" }];
+    }
+    if ((this.columnsAt.get(Number(m[1])) ?? 1) > 1) return [];
+    const message = 'a columnBreak needs columns: this stretch has one; set page.columns ({"count": 2}) or remove the break';
+    return [{ ...err(`${path}/type`, message), code: "column_break_outside_columns" }];
   }
 
   /**
@@ -440,6 +572,11 @@ export class Validator {
       }
     }
     errors.push(...this.validatePageDecoration(page, view, at));
+    if (at === "/page" && "start" in page) {
+      const message = "start says how a break's stretch begins: put it on a pageBreak's page, not the document's";
+      errors.push({ ...err("/page/start", message), code: "section_start_invalid" });
+    }
+    if ("columns" in page) errors.push(...this.validateColumns(page.columns, { page: view }, `${at}/columns`));
     return errors;
   }
 
@@ -549,6 +686,19 @@ export class Validator {
       errors.push(err(`${path}/page/background`, "a document has one page colour: set background on the top-level page, not on a break"));
     }
     const { background: _refused, ...rest } = page as Any;
+    if ("start" in rest) {
+      if (!(Schema.SECTION_STARTS as readonly Any[]).includes(rest.start)) {
+        const message = 'start is "nextPage" (a new page, the default) or "continuous" (the same page, to change columns there)';
+        errors.push({ ...err(`${path}/page/start`, message), code: "section_start_invalid" });
+      } else if (rest.start === "continuous") {
+        // Named only when they are page keys: anything else is the document's own string.
+        const other = Object.keys(rest).filter(needsNewPage);
+        if (other.length > 0) {
+          const message = `a continuous break changes only columns; ${other.join(", ")} need a new page: drop start, or move them to a break of their own`;
+          errors.push({ ...err(`${path}/page`, message), code: "section_continuous_invalid" });
+        }
+      }
+    }
     errors.push(...this.validatePage(rest, this.views.get(Number(path.slice("/blocks/".length))) ?? rest, `${path}/page`));
     return errors;
   }
@@ -706,6 +856,14 @@ export class Validator {
         errors.push(...this.validatePageBreak(block, path));
         break;
 
+      case "columnBreak":
+        errors.push(...this.validateColumnBreak(path));
+        break;
+
+      case "toc":
+        errors.push(...this.validateToc(block, path));
+        break;
+
       case "hr":
         break;
     }
@@ -741,6 +899,8 @@ export class Validator {
         err(`${path}/text`, isNote ? 'A footnote run requires `"text": ""` (Word numbers the mark).' : "Run must have a string `text` field."),
       );
     }
+    if (run.bookmark !== undefined) errors.push(...this.validateBookmark(run, path));
+    if (run.field !== undefined) errors.push(...this.validateField(run, path));
     if (isNote) errors.push(...this.validateFootnote(run, path));
     for (const flag of ["bold", "italic", "underline", "strike", "code", "smallCaps"] as const) {
       if (run[flag] !== undefined && typeof run[flag] !== "boolean") {

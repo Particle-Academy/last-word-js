@@ -10,16 +10,20 @@
  */
 
 import { base64Encode } from "../helpers/image-size";
-import type { Block, Doc, ListItem, Run } from "../schema/types";
+import type { Block, Doc, ListItem, Run, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
-import { at, el, els, parseXml, type XmlNode } from "./xml";
+import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
+import { foldCase } from "../schema/run-walk";
+import { NS_W, branch } from "./shape-reader";
 import { Schema } from "../schema/schema";
+import { columnCount, columnTextTwips, fitColumns } from "../schema/columns";
+import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
 import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
-import { phpInt } from "./structure";
+import { phpInt, phpTrim } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -61,6 +65,92 @@ const ORDERED_NUM_FMTS = [
   "lowerLetter",
 ];
 
+/** Paragraph styles read as code and as quotes, this package's and the common foreign spellings. */
+const CODE_STYLE = /^(CodeBlock|SourceCode|HTMLPreformatted|Code)$/i;
+const QUOTE_STYLE = /^(Quote|IntenseQuote|BlockQuote|Blockquote)$/i;
+
+type UnrepresentedKind = UnrepresentedNote["kind"];
+
+/**
+ * The deepest `mc:AlternateContent` read as markup inside a paragraph or a run; any deeper
+ * is read as its text and reported. Between blocks there is no cap: the part's nesting
+ * limit bounds that walk.
+ */
+const MAX_MC_DEPTH = 8;
+
+/**
+ * What marks a run that is a column break: its text is the newline the break reads as where
+ * it cannot be a block, and the paragraph splits there where it can. A symbol, so no
+ * document can forge it, and `parseParagraph()` takes it off.
+ */
+const COLUMN_BREAK = Symbol("columnBreak");
+type Piece = Run & { [COLUMN_BREAK]?: true; [BOOKMARK]?: { id: string; name: string | null } };
+
+/** What marks a piece that is a bookmark's start (its name) or end (null): `resolveBookmarks()` takes it off. */
+const BOOKMARK = Symbol("bookmark");
+
+/** How deeply body fields nest before the reader stops tracking them. */
+const MAX_FIELD_DEPTH = 32;
+
+/**
+ * How many times one read looks ahead for a table of contents' end. Each look can run to
+ * the end of its container, so a file of unclosed TOCs is bounded; past it a TOC reads as
+ * its text, as an unclosed one does.
+ */
+const MAX_TOC_SCANS = 20;
+
+/** An open complex field in body text. `token` is set once it is one the model holds. */
+interface OpenField {
+  instr: string;
+  separated: boolean;
+  token: string | null;
+  text: string;
+  /** The w:r its cached result began in, whose formatting it takes. */
+  from: XmlNode | null;
+}
+
+/** One paragraph, before it is decided what block it is. */
+interface Paragraph {
+  style: string;
+  props: Record<string, unknown>;
+  /** The heading level its style or outline level gives it, or null. */
+  level: number | null;
+  numPr: { numId: string; ilvl: number } | null;
+  bottomBorder: boolean;
+  codeLanguage: string | null;
+  runs: Run[];
+  /** The runs between column breaks, when it holds any; in `runs` each break is a newline. */
+  segments: Run[][] | null;
+  images: Block[];
+  /** It holds a drawing, read or not: with no text, it is not a blank line. */
+  drawn: boolean;
+  /** Header/footer only: pictures met before any of the paragraph's text. */
+  leading: Block[];
+  pageBreak: boolean;
+}
+
+/** What one paragraph's runs carry from one w:r to the next. */
+interface ParagraphState {
+  pageBreak: boolean;
+  drawn: boolean;
+  images: Block[];
+  leading: Block[];
+  seenText: boolean;
+  /**
+   * A complex field in a header or footer: null outside one, its instruction so far, or
+   * false while its cached result is skipped.
+   */
+  field: string | false | null;
+  /** Body text: the complex fields open here, outermost first. */
+  fields: OpenField[];
+  /** Its fields do not balance inside the paragraph, so none is tracked and it reads as its text. */
+  fieldsOff: boolean;
+  /** Fields open past `MAX_FIELD_DEPTH`: counted, not tracked. */
+  fieldOverflow: number;
+  /** A footnote's own mark was just read: the space or tab after it is the mark's. */
+  afterMark: boolean;
+}
+
 interface FlatListItem {
   numId: string;
   ilvl: number;
@@ -75,20 +165,23 @@ interface WalkCtx {
 
 /** What ending a section does to the blocks: see `planSections()`. */
 interface SectionPlan {
-  break: Record<string, unknown> | null;
+  break: Record<string, unknown>;
   width: number;
+  columns: number;
   dropped: number;
+  /** What reading its headers and footers reported, `where` within the break. */
+  notes: UnrepresentedNote[];
 }
-
-/** Marks where a section ended, among the blocks of a walk, until the walk is finished. */
-const SECTION_END = "#section-end";
 
 export class DocxReader {
   private parts: Record<string, Uint8Array> = {};
   private rels: Record<string, RelInfo> = {};
   private numOrdered: Record<string, boolean> = {};
-  /** The section's text column in twips. */
+  /** The section's text column in twips: with columns, the narrowest. */
   private contentWidth = 9360;
+
+  /** How many columns the section being read has: where a column break can be a block. */
+  private sectionColumns = 1;
 
   /**
    * The document's footnotes, by `w:id`, from the part its `footnotes`
@@ -105,6 +198,35 @@ export class DocxReader {
 
   /** True while a footnote's blocks are read: a reference inside one is ignored. */
   private inFootnote = false;
+
+  /**
+   * True while a header or footer is read as blocks: images are held to the template
+   * letterhead's media checks, fields read as their tokens, and a picture before a
+   * paragraph's text goes first.
+   */
+  private inBand = false;
+
+  /** Image bytes taken into header/footer blocks so far, against the media total cap. */
+  private bandMediaBytes = 0;
+
+  /** A band part once read, by part and model key. */
+  private bandCache = new Map<string, Record<string, unknown> | null>();
+
+  /** How deep the `mc:AlternateContent` being read is nested, in paragraphs and runs. */
+  private mcDepth = 0;
+
+  /** Where a shape report goes: `/blocks`, or the header or footer being read. */
+  private shapeWhere = "/blocks";
+
+  /** The body bookmarks read so far, by folded name, and the ids of their markers. */
+  private bookmarksSeen = new Set<string>();
+  private bookmarkIds = new Set<string>();
+
+  private tocCount = 0;
+  private tocScans = 0;
+
+  /** What the document holds that the model does not: places, kinds and counts, never text. */
+  private unrepresented: UnrepresentedNote[] = [];
 
   private sectionPlan: SectionPlan[] = [];
 
@@ -132,16 +254,24 @@ export class DocxReader {
     // Top-level `page` is the first section, and every later one a break holding what
     // differs from the page before it. Read before any block, so a chart that spans
     // the column -- the writer's default -- reads back without a size.
-    const { sections, nested } = body ? sectionsOf(body) : { sections: [undefined], nested: 0 };
+    this.unrepresented = [];
+    this.bookmarksSeen = new Set();
+    this.bookmarkIds = new Set();
+    this.tocCount = 0;
+    this.tocScans = 0;
+    this.inBand = false;
+    this.bandMediaBytes = 0;
+    this.bandCache = new Map();
+    this.mcDepth = 0;
+    const { sections, nested } = body ? this.sectionsOf(body) : { sections: [undefined], nested: 0 };
     this.sectionPlan = [];
     this.sectionCursor = 0;
     this.sectionTargets = { header: {}, footer: {} };
-    this.contentWidth = contentWidthOf(sections[0]);
     const page = this.readPage(sections[0], root);
+    this.contentWidth = columnTextTwips(page?.columns, contentWidthOf(sections[0]));
+    this.sectionColumns = columnCount(page?.columns);
     this.planSections(sections, page ?? {});
-    const unrepresented: { where: string; kind: "layout-not-preserved"; count: number }[] = [];
-
-    const doc: Doc = { blocks: body ? finishSections(this.walkBody(body.children, { topLevel: true }), unrepresented) : [] };
+    const doc: Doc = { blocks: body ? this.parseBlocks(body, { topLevel: true }) : [] };
 
     const title = this.readTitle();
     if (title !== null) doc.title = title;
@@ -159,8 +289,8 @@ export class DocxReader {
     if (defaults.size !== null) (doc as Any).defaultSize = defaults.size;
     // Never document text: locations and counts only, like the exchange report.
     const dropped = nested + droppedByFirstSection(sections[0]);
-    if (dropped > 0) unrepresented.push({ where: "/page", kind: "layout-not-preserved", count: dropped });
-    if (unrepresented.length > 0) doc.unrepresented = unrepresented;
+    if (dropped > 0) this.unrepresented.push({ where: "/page", kind: "layout-not-preserved", count: dropped });
+    if (this.unrepresented.length > 0) doc.unrepresented = this.unrepresented;
     // A .dotx reads exactly like its .docx twin, and says so.
     if (kind === TEMPLATE) (doc as Any).sourceKind = TEMPLATE;
 
@@ -170,23 +300,29 @@ export class DocxReader {
   /**
    * What ending each section does to the blocks. `w:type` says how a section STARTS, so
    * the break between sections k-1 and k is decided by section k's type; absent is
-   * nextPage. A continuous section that does not break leaves the model's page as it
-   * was. Mirrors PHP `DocxReader::planSections()`.
+   * nextPage. A continuous section on the same paper changes only the model's columns, and
+   * the next one is compared with the page the model actually has. Mirrors PHP `DocxReader::planSections()`.
    */
   private planSections(sections: (XmlNode | undefined)[], first: Record<string, unknown>): void {
     let current = first;
     for (const sectPr of sections.slice(1)) {
+      const mark = this.unrepresented.length;
       let next = this.readPage(sectPr) ?? {};
+      const notes = this.unrepresented.splice(mark);
       const knownPaper = paperKnown(sectPr);
       const change = pageChange(current, next, knownPaper);
       const type = at(el(sectPr, "type"), "val");
-      const breaks = type !== "continuous" || change.orientation !== undefined || change.size !== undefined;
-      let dropped = 0;
-      if (!breaks) {
-        dropped += 1;
+      let dropped = parseColumns(sectPr).dropped;
+      let into = change;
+      if (type === "continuous" && change.orientation === undefined && change.size === undefined) {
+        // On the same page: the columns change, and nothing else can.
+        const { columns, ...rest } = change;
+        into = { start: "continuous", ...(columns !== undefined ? { columns } : {}) };
+        dropped += Object.keys(rest).length > 0 ? 1 : 0;
+        const { columns: _before, ...page } = current;
+        current = next.columns !== undefined ? { ...page, columns: next.columns } : page;
       } else {
         dropped += type === undefined || type === "nextPage" || type === "continuous" ? 0 : 1;
-        dropped += columns(sectPr) > 1 ? 1 : 0;
         if (!knownPaper) {
           next = { ...next };
           delete next.size;
@@ -196,15 +332,50 @@ export class DocxReader {
       }
       dropped += restarts(sectPr, true) ? 1 : 0;
       dropped += knownPaper ? 0 : 1;
-      this.sectionPlan.push({ break: breaks ? change : null, width: contentWidthOf(sectPr), dropped });
+      this.sectionPlan.push({
+        break: into,
+        width: columnTextTwips(current.columns, contentWidthOf(sectPr)),
+        columns: columnCount(current.columns),
+        dropped,
+        notes,
+      });
     }
   }
 
-  /** The section the top-level walk has just passed the end of, as a marker block. */
-  private endSection(): Block {
+  /**
+   * The section the top-level walk has just passed the end of: the width the next blocks
+   * measure against, what was dropped, and the break, if it is one.
+   */
+  private endSection(blocks: Block[]): void {
     const plan = this.sectionPlan[this.sectionCursor++];
-    if (plan !== undefined) this.contentWidth = plan.width;
-    return { type: SECTION_END, plan } as unknown as Block;
+    if (plan === undefined) return;
+    this.contentWidth = plan.width;
+    this.sectionColumns = plan.columns;
+    const where = `/blocks/${blocks.length}`;
+    for (const note of plan.notes) this.unrepresented.push({ ...note, where: where + note.where });
+    if (plan.dropped > 0) this.unrepresented.push({ where, kind: "layout-not-preserved", count: plan.dropped });
+    blocks.push({ type: "pageBreak", page: plan.break } as Block);
+  }
+
+  /**
+   * The body's sections in order, each by the `w:sectPr` describing it, the body's own
+   * last; and how many sit inside a code or quote block, which are not read. Through the
+   * same wrappers `parseBlocks()` reads through. PHP `DocxReader::sections()`.
+   */
+  private sectionsOf(body: XmlNode): { sections: (XmlNode | undefined)[]; nested: number } {
+    const sections: (XmlNode | undefined)[] = [];
+    let nested = 0;
+    for (const node of this.blockChildren(body)) {
+      if (node.name === "p") {
+        const sectPr = el(el(node, "pPr"), "sectPr");
+        if (sectPr) sections.push(sectPr);
+      } else if (node.name === "sdt") {
+        const content = el(node, "sdtContent");
+        if (content) nested += sectionsIn(content);
+      }
+    }
+    sections.push(el(body, "sectPr"));
+    return { sections, nested };
   }
 
   private readPage(sectPr: XmlNode | undefined, document: XmlNode | null = null): Record<string, unknown> | null {
@@ -236,6 +407,8 @@ export class DocxReader {
     if (Object.keys(margins).length > 0) out.margins = margins;
 
     Object.assign(out, this.readBands(sectPr), pageDecoration(sectPr, document));
+    const { columns } = parseColumns(sectPr);
+    if (columns !== null) out.columns = columns;
 
     return Object.keys(out).length > 0 ? out : null;
   }
@@ -268,7 +441,7 @@ export class DocxReader {
     const found: Record<string, Record<string, unknown>> = {};
     for (const kind of ["header", "footer"] as const) {
       const def = this.sectionTargets[kind]!.default ?? null;
-      const band = def !== null ? this.readBandPart(def) : null;
+      const band = def !== null ? this.bandPartOnce(def, kind) : null;
       if (band !== null) found[kind] = band;
       for (const [type, on] of [
         ["first", titlePg],
@@ -278,7 +451,7 @@ export class DocxReader {
         const key = `${type}${kind === "header" ? "Header" : "Footer"}`;
         const target = this.sectionTargets[kind]![type] ?? null;
         if (target !== null && target === def) continue;
-        let variant: Record<string, unknown> | null = target !== null ? this.readBandPart(target) : null;
+        let variant: Record<string, unknown> | null = target !== null ? this.bandPartOnce(target, key) : null;
         if (variant === null && band !== null) variant = { blocks: [] };
         if (variant !== null) found[key] = variant;
       }
@@ -322,17 +495,30 @@ export class DocxReader {
     return node !== undefined && toggleOn(at(node, "val"));
   }
 
+  /** `readBandPart()`, once per part and key: a part several sections share is read, and reported, once. */
+  private bandPartOnce(partName: string, key: string): Record<string, unknown> | null {
+    const id = `${partName}|${key}`;
+    if (!this.bandCache.has(id)) this.bandCache.set(id, this.readBandPart(partName, key));
+    return this.bandCache.get(id)!;
+  }
+
   /**
-   * One header or footer part as a one-line band: left / center / right text
-   * with its field tokens read back (`{page}`, `{date:yyyy-MM-dd}`, ...). Null
-   * when the part is missing or holds no text. Mirrors the slot half of PHP
-   * DocxReader::parseBandPart(): tab-separated segments become
-   * left/center/right; a field that is a token becomes it and its cached result
-   * is skipped, any other field keeps its cached result as text.
+   * One header or footer part as a band: left / center / right text with its field tokens
+   * read back (`{page}`, `{date:yyyy-MM-dd}`, ...), or the `{blocks}` form when one line
+   * cannot hold it. Null when the part is missing or holds nothing. Tab-separated segments
+   * become left/center/right; a field that is a token becomes it and its cached result is
+   * skipped, any other field keeps its cached result as text. Mirrors PHP `parseBandPart()`.
    */
-  private readBandPart(partName: string): Record<string, unknown> | null {
+  private readBandPart(partName: string, key: string): Record<string, unknown> | null {
     const xml = this.partText(partName);
     const root = xml ? parseXml(xml) : null;
+    if (root === null) return null;
+
+    const [images, extra] = bandOverflow(root);
+    if ((images > 0 || extra > 0) && this.parts[partName]!.length <= PART_LIMIT) {
+      return this.readBlocksBand(root, partName, key, images);
+    }
+    this.noteBand(key, images, extra, 0);
     const p = el(root, "p");
     if (!p) return null;
 
@@ -373,6 +559,15 @@ export class DocxReader {
           segments.push("");
         } else if (name === "hyperlink" || name === "smartTag") {
           walk(child);
+        } else if (name === "AlternateContent") {
+          // One branch, never both; one the reader cannot choose is read as its first
+          // choice, and reported; an empty one loses nothing.
+          let taken = branch(child);
+          if (taken === null) {
+            taken = el(child, "Choice") ?? null;
+            if (taken !== null) this.note(`/page/${key}`, "shape");
+          }
+          if (taken !== null) walk(taken);
         }
       }
     };
@@ -402,6 +597,38 @@ export class DocxReader {
     if (/^[0-9A-F]{6}$/.test(color) && color !== "6B7280") band.color = "#" + color;
 
     return band;
+  }
+
+  /**
+   * A header or footer as `{blocks: [...]}` (last-word#6), read by the body's own block
+   * reader against the part's OWN relationships. What even blocks cannot hold is still
+   * reported: pictures that did not become image blocks as `image`, charts as `chart`. A
+   * page break is dropped: it means nothing in a running header.
+   */
+  private readBlocksBand(root: XmlNode, partName: string, key: string, pictures: number): Record<string, unknown> | null {
+    const rels = this.rels;
+    const slash = partName.lastIndexOf("/") + 1;
+    this.rels = this.loadRels(`${partName.slice(0, slash)}_rels/${partName.slice(slash)}.rels`);
+    this.inBand = true;
+    this.shapeWhere = `/page/${key}`;
+    const count = { images: 0, charts: 0 };
+    let blocks: Block[];
+    try {
+      blocks = bandBlocksOnly(this.parseBlocks(root, {}), count);
+    } finally {
+      this.rels = rels;
+      this.inBand = false;
+      this.shapeWhere = "/blocks";
+    }
+    this.noteBand(key, Math.max(0, pictures - count.images - count.charts), 0, count.charts);
+    return blocks.length === 0 ? null : { blocks };
+  }
+
+  /** What a header or footer held that the model could not (last-word#5). */
+  private noteBand(key: string, images: number, blocks: number, charts: number): void {
+    for (const [kind, count] of [["image", images], ["nested-block", blocks], ["chart", charts]] as const) {
+      if (count > 0) this.unrepresented.push({ where: `/page/${key}`, kind, count });
+    }
   }
 
   private readDocDefaults(): { font: string | null; size: number | null } {
@@ -491,13 +718,12 @@ export class DocxReader {
    * The model run for a `w:footnoteReference`: `{text: "", footnote: {blocks}}`,
    * its blocks read by the body's own block reader against the footnotes
    * part's relationships. Null -- nothing in the model -- for a reference inside
-   * another footnote (Word allows none), for an id with no footnote, and for a
-   * footnote with no content. (A header or footer is read as a band here,
-   * which never reaches this.)
+   * another footnote, a header or a footer (Word allows none), for an id with no
+   * footnote, and for a footnote with no content.
    */
   private footnoteRun(id: string): Run | null {
     const node = this.footnoteNodes.get(id);
-    if (this.inFootnote || node === undefined) return null;
+    if (this.inFootnote || this.inBand || node === undefined) return null;
     if (!this.footnoteCache.has(id)) {
       const rels = this.rels;
       this.rels = this.footnoteRels;
@@ -507,7 +733,7 @@ export class DocxReader {
         // the writer puts the mark in a paragraph of its own before a note that
         // opens with a table, and closes one that ends with a table with an
         // empty one, and neither is the author's.
-        this.footnoteCache.set(id, this.walkBody(node.children, {}).filter((block) => !isEmptyParagraph(block)));
+        this.footnoteCache.set(id, this.parseBlocks(node, {}).filter((block) => !isEmptyParagraph(block)));
       } finally {
         this.rels = rels;
         this.inFootnote = false;
@@ -541,7 +767,12 @@ export class DocxReader {
 
   // ── Body walking ─────────────────────────────────────────────────────────
 
-  private walkBody(nodes: XmlNode[], ctx: WalkCtx): Block[] {
+  /**
+   * The children of a block container (w:body, w:tc, w:sdtContent, a header ...) as model
+   * blocks, consecutive list, code and quote paragraphs grouped. Mirrors PHP
+   * `parseBlockContainer()`.
+   */
+  private parseBlocks(container: XmlNode, ctx: WalkCtx): Block[] {
     const blocks: Block[] = [];
     let listBuf: FlatListItem[] = [];
     let codeBuf: string[] | null = null;
@@ -556,9 +787,10 @@ export class DocxReader {
     };
     const flushCode = (): void => {
       if (codeBuf !== null) {
-        const block: Block = { type: "code", text: codeBuf.join("\n") };
-        if (codeLang !== null) (block as Any).language = codeLang;
-        blocks.push(orderCodeKeys(block));
+        const block: Any = { type: "code" };
+        if (codeLang !== null) block.language = codeLang;
+        block.text = codeBuf.join("\n");
+        blocks.push(block as Block);
         codeBuf = null;
         codeLang = null;
       }
@@ -575,236 +807,401 @@ export class DocxReader {
       flushQuote();
     };
 
-    for (const node of nodes) {
-      switch (node.name) {
-        case "p": {
-          const kind = this.classifyParagraph(node);
-          const endsSection = ctx.topLevel === true && el(el(node, "pPr"), "sectPr") !== undefined;
-          if (endsSection && kind.kind === "blocks" && kind.blocks.every(holdsNothing)) {
-            // The paragraph that only carries the section break is not the author's.
-            flushAll();
-            blocks.push(this.endSection());
-            break;
-          }
-          if (kind.kind === "listItem") {
-            flushCode();
-            flushQuote();
-            listBuf.push(kind.item);
-          } else if (kind.kind === "codeLine") {
-            flushList();
-            flushQuote();
-            if (codeBuf === null) {
-              codeBuf = [];
-              codeLang = kind.language ?? null;
-            }
-            codeBuf.push(kind.text);
-          } else if (kind.kind === "quoteParagraph" && !ctx.insideQuote) {
-            flushList();
-            flushCode();
-            if (quoteBuf === null) quoteBuf = [];
-            quoteBuf.push(...kind.blocks);
-          } else {
-            flushAll();
-            blocks.push(...kind.blocks);
-          }
-          if (endsSection) {
-            flushAll();
-            blocks.push(this.endSection());
-          }
-          break;
-        }
-        case "tbl":
-          flushAll();
-          // Drop the pad the writer puts BETWEEN adjacent tables — the one
-          // that stops Word merging them. Deliberately narrow: only an empty
-          // paragraph sandwiched between two tables goes, so a blank line an
-          // author actually wrote still survives the read.
-          if (blocks.length >= 2 && isEmptyParagraph(blocks[blocks.length - 1]) &&
-              (blocks[blocks.length - 2] as Any)?.type === "table") {
-            blocks.pop();
-          }
-          blocks.push(this.parseTable(node, { ...ctx, topLevel: false }));
-          break;
-        case "sdt": {
-          flushAll();
-          blocks.push(...this.parseSdt(node, ctx));
-          break;
-        }
-        case "sectPr":
-        case "bookmarkStart":
-        case "bookmarkEnd":
-        case "proofErr":
-          break;
-        default:
-          // Unknown container: recurse looking for readable content (degrade, never throw).
-          if (node.children.length > 0) {
-            const inner = this.walkBody(node.children, ctx);
-            if (inner.length > 0) {
-              flushAll();
-              blocks.push(...inner);
-            }
-          }
-          break;
+    let sectionEnded = false;
+    /** The block count just after a section ended: what follows opens the next one. */
+    let sectionStart = -1;
+    const endSection = (): void => {
+      flushAll();
+      this.endSection(blocks);
+      sectionEnded = false;
+      sectionStart = blocks.length;
+    };
+    // Inside a table of contents: the child and the element that end it. Its paragraphs are
+    // Word's cached entries, which the toc block regenerates, so they are skipped.
+    let tocUntil: { index: number; end: XmlNode } | null = null;
+    const children = this.blockChildren(container);
+    for (const [index, node] of children.entries()) {
+      if (sectionEnded) endSection();
+      // After this paragraph, whatever it turns out to hold.
+      sectionEnded = ctx.topLevel === true && node.name === "p" && el(el(node, "pPr"), "sectPr") !== undefined;
+      if (tocUntil !== null) {
+        if (index < tocUntil.index) continue;
+        blocks.push(...this.paragraphPart(node, tocUntil.end, false));
+        tocUntil = null;
+        continue;
       }
+      const toc = node.name === "p" && !this.inBand && !this.inFootnote ? tocStart(node) : null;
+      if (toc !== null) {
+        // A TOC becomes a toc block only where the model can hold one, and only when its end
+        // is found. Anything else reads as its text.
+        const close = ctx.topLevel === true && this.tocCount < Schema.MAX_TOCS && this.tocScans++ < MAX_TOC_SCANS ? tocClose(children, index, toc.begin) : null;
+        if (close === null) this.note("/blocks", "structure-not-recovered");
+        else {
+          flushAll();
+          blocks.push(...this.paragraphPart(node, toc.begin, true));
+          blocks.push({ type: "toc", ...(toc.levels !== Schema.TOC_LEVELS_DEFAULT ? { levels: toc.levels } : {}) });
+          this.tocCount++;
+          if (close.index === index) blocks.push(...this.paragraphPart(node, close.end, false));
+          else tocUntil = close;
+          continue;
+        }
+      }
+      if (node.name === "tbl") {
+        flushAll();
+        // Drop the pad the writer puts BETWEEN adjacent tables — the one that stops Word
+        // merging them. Deliberately narrow: only an empty paragraph sandwiched between
+        // two tables goes, so a blank line an author wrote still survives the read.
+        if (blocks.length >= 2 && isEmptyParagraph(blocks[blocks.length - 1]) && blocks[blocks.length - 2]!.type === "table") {
+          blocks.pop();
+        }
+        blocks.push(this.parseTable(node, { ...ctx, topLevel: false }));
+        continue;
+      }
+      if (node.name === "sdt") {
+        flushAll();
+        blocks.push(...this.parseTaggedSdt(node));
+        continue;
+      }
+      if (node.name === "AlternateContent") {
+        // A choice the reader does not understand, with no fallback: its text.
+        flushAll();
+        blocks.push(...this.textOfMarkup(node));
+        continue;
+      }
+
+      const p = this.parseParagraph(node);
+      // A paragraph that only carries a section break is not the author's.
+      if (sectionEnded && p.runs.length === 0 && p.images.length === 0 && !p.pageBreak && p.numPr === null && !p.bottomBorder) continue;
+
+      const isCode = CODE_STYLE.test(p.style);
+      const isQuote = QUOTE_STYLE.test(p.style) && !ctx.insideQuote;
+      // A column break is a block only where the model can hold one: a body paragraph or
+      // heading at the top level, in a section with columns. Anywhere else it stays the
+      // newline it reads as, so the words either side stay apart, and is reported.
+      const split = p.segments !== null && ctx.topLevel === true && this.sectionColumns > 1 && p.numPr === null && !isCode && !isQuote;
+      if (p.segments !== null && !split) this.note("/blocks", "layout-not-preserved", p.segments.length - 1);
+
+      if (p.leading.length > 0) {
+        flushAll();
+        blocks.push(...p.leading);
+      }
+      if (p.numPr !== null) {
+        flushCode();
+        flushQuote();
+        listBuf.push({ ...p.numPr, runs: p.runs });
+        continue;
+      }
+      // Code: the SDT-less tolerance path — a bare style, or PHP last-word ≤0.1.x output,
+      // which kept the language in an invisible `LastWordCode_{lang}` bookmark.
+      if (isCode) {
+        flushList();
+        flushQuote();
+        if (codeBuf === null) {
+          codeBuf = [];
+          codeLang = p.codeLanguage;
+        }
+        codeBuf.push(plainText(p.runs));
+        continue;
+      }
+      if (isQuote) {
+        flushList();
+        flushCode();
+        (quoteBuf ??= []).push(...this.paragraphBlocks(p));
+        continue;
+      }
+      flushAll();
+      if (split) {
+        // The paragraph between breaks, each break a block; its pictures and any page break
+        // follow, as for a paragraph that does not split.
+        p.segments!.forEach((runs, k) => {
+          if (k > 0) blocks.push({ type: "columnBreak" } as Block);
+          if (runs.length > 0) blocks.push(...this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false }));
+        });
+        blocks.push(...p.images);
+        if (p.pageBreak) blocks.push({ type: "pageBreak" });
+        continue;
+      }
+      blocks.push(...this.paragraphBlocks(p));
     }
+    // The paragraph the writer closes an empty last section with is not the author's.
     flushAll();
+    if (!sectionEnded && blocks.length === sectionStart + 1 && isEmptyParagraph(blocks[sectionStart])) blocks.pop();
+    if (sectionEnded) endSection();
     return blocks;
   }
 
-  private parseSdt(sdt: XmlNode, ctx: WalkCtx): Block[] {
-    const tag = at(el(el(sdt, "sdtPr"), "tag"), "val") ?? "";
-    const content = el(sdt, "sdtContent");
-    if (!content) return [];
-
-    if (tag === SDT_TAG_CODE || tag.startsWith(SDT_TAG_CODE + ":")) {
-      const lines = els(content, "p").map((p) => this.plainText(p));
-      const block: Block = { type: "code", text: lines.join("\n") };
-      if (tag.length > SDT_TAG_CODE.length + 1) {
-        (block as Any).language = tag.slice(SDT_TAG_CODE.length + 1);
-      }
-      return [orderCodeKeys(block)];
-    }
-    if (tag === SDT_TAG_QUOTE) {
-      return [{ type: "quote", blocks: this.walkBody(content.children, { ...ctx, insideQuote: true, topLevel: false }) }];
-    }
-    // Unknown SDT: read its content transparently.
-    return this.walkBody(content.children, ctx);
-  }
-
-  // ── Paragraph classification ─────────────────────────────────────────────
-
-  private classifyParagraph(
-    p: XmlNode,
-  ):
-    | { kind: "listItem"; item: FlatListItem }
-    | { kind: "codeLine"; text: string; language?: string }
-    | { kind: "quoteParagraph"; blocks: Block[] }
-    | { kind: "blocks"; blocks: Block[] } {
-    const pPr = el(p, "pPr");
-    const styleId = at(el(pPr, "pStyle"), "val") ?? "";
-
-    // List item?
-    const numPr = el(pPr, "numPr");
-    if (numPr) {
-      const numId = at(el(numPr, "numId"), "val") ?? "";
-      const ilvl = parseInt(at(el(numPr, "ilvl"), "val") ?? "0", 10) || 0;
-      return { kind: "listItem", item: { numId, ilvl, runs: this.parseRuns(p, undefined) } };
-    }
-
-    // Code line? (SDT-less tolerance path — bare style, or PHP last-word
-    // ≤0.1.x output which stashed the language in an invisible
-    // `LastWordCode_{lang}` bookmark on the first code paragraph.)
-    if (/^(CodeBlock|SourceCode|HTMLPreformatted|Code)$/i.test(styleId)) {
-      const language = this.legacyBookmarkLanguage(p);
-      return language !== undefined
-        ? { kind: "codeLine", text: this.plainText(p), language }
-        : { kind: "codeLine", text: this.plainText(p) };
-    }
-
+  /** What one paragraph that is not a list item or code becomes: itself, its pictures, its page break. */
+  private paragraphBlocks(p: Paragraph): Block[] {
+    const text = plainText(p.runs);
+    const bare = text === "" && p.images.length === 0;
+    if (bare && p.pageBreak) return [{ type: "pageBreak" }];
     const blocks: Block[] = [];
-
-    // Images (drawings may sit alongside text runs).
-    const drawings = findAll(p, "drawing");
-    const runs = this.parseRuns(p, undefined);
-
-    // Heading?
-    const headingMatch = /^Heading([1-9])$/i.exec(styleId);
-    const outlineLvl = at(el(pPr, "outlineLvl"), "val");
-    if (headingMatch || outlineLvl !== undefined) {
-      const raw = headingMatch ? parseInt(headingMatch[1]!, 10) : parseInt(outlineLvl ?? "0", 10) + 1;
-      const level = Math.min(6, Math.max(1, raw)) as 1 | 2 | 3 | 4 | 5 | 6;
-      blocks.push({ type: "heading", level, runs, ...paragraphPropsFrom(pPr) });
-      for (const d of drawings) blocks.push(...this.parseDrawing(d));
-      return { kind: "blocks", blocks };
+    if (p.level !== null && (text !== "" || p.runs.length === 0)) {
+      blocks.push({ type: "heading", level: p.level, runs: p.runs, ...p.props } as Block);
+    } else if (bare && p.bottomBorder && p.runs.length === 0) {
+      return [{ type: "hr" }];
+    } else if (text !== "" || (p.images.length === 0 && (p.runs.length > 0 || !(p.drawn || this.inBand)))) {
+      // In a header or footer an empty paragraph is the container's own, as in PHP.
+      blocks.push({ type: "paragraph", runs: p.runs, ...p.props } as Block);
     }
-
-    // Page break only?
-    const hasPageBreak = findAll(p, "br").some((br) => at(br, "type") === "page");
-    const text = runs.map((r) => r.text).join("");
-    if (hasPageBreak && text === "" && drawings.length === 0) {
-      return { kind: "blocks", blocks: [{ type: "pageBreak" }] };
-    }
-
-    // Horizontal rule? (bottom-border-only empty paragraph)
-    const pBdr = el(pPr, "pBdr");
-    if (pBdr && el(pBdr, "bottom") && text === "" && drawings.length === 0) {
-      return { kind: "blocks", blocks: [{ type: "hr" }] };
-    }
-
-    // Plain (or quote-styled) paragraph.
-    if (text !== "" || drawings.length === 0) {
-      const para: Block = { type: "paragraph", runs, ...paragraphPropsFrom(pPr) };
-      blocks.push(para);
-    }
-    for (const d of drawings) blocks.push(...this.parseDrawing(d));
-
-    if (/^(Quote|IntenseQuote|BlockQuote|Blockquote)$/i.test(styleId)) {
-      return { kind: "quoteParagraph", blocks };
-    }
-    return { kind: "blocks", blocks };
+    blocks.push(...p.images);
+    if (p.pageBreak) blocks.push({ type: "pageBreak" });
+    return blocks;
   }
 
   /**
-   * Back-compat: the code language from a PHP last-word ≤0.1.x
-   * `LastWordCode_{lang}` bookmark on this paragraph, if present. The
-   * canonical carrier is the `lastword:code:{lang}` sdt tag.
+   * What a paragraph holds before (or after) the element `end` -- the text around a TOC -- as
+   * the blocks it reads as: a paragraph when there is text, nothing otherwise. Read from a
+   * copy cut at the child that holds `end`. Mirrors PHP `paragraphPart()`.
    */
-  private legacyBookmarkLanguage(p: XmlNode): string | undefined {
-    for (const child of p.children) {
-      if (child.name !== "bookmarkStart") continue;
-      const name = at(child, "name") ?? "";
-      if (name.startsWith("LastWordCode_") && name.length > "LastWordCode_".length) {
-        return name.slice("LastWordCode_".length);
-      }
-    }
-    return undefined;
+  private paragraphPart(p: XmlNode, end: XmlNode, before: boolean): Block[] {
+    const cut = p.children.findIndex((child) => child === end || holds(child, end));
+    const kept = p.children.filter((child, i) => (before ? i < cut : i > cut || child.name === "pPr"));
+    const read = this.parseParagraph({ ...p, children: kept });
+    return plainText(read.runs) === "" ? [] : [{ type: "paragraph", runs: read.runs, ...read.props } as Block];
   }
 
-  /** Concatenated visible text of a paragraph (tabs and soft breaks included). */
-  private plainText(p: XmlNode): string {
-    return this.parseRuns(p, undefined)
-      .map((r) => r.text)
-      .join("");
+  /**
+   * A block container's children, through w:customXml, unknown w:sdt and any other wrapper,
+   * so wrapped content degrades instead of vanishing. The sdts tagged as this package's
+   * code and quote are returned as they are, and an `mc:AlternateContent` as the one
+   * branch the reader takes, or itself when it can take none.
+   */
+  private blockChildren(container: XmlNode): XmlNode[] {
+    const out: XmlNode[] = [];
+    for (const node of container.children) {
+      switch (node.name) {
+        case "p":
+        case "tbl":
+          out.push(node);
+          break;
+        case "sdt": {
+          const content = el(node, "sdtContent");
+          if (lastWordTag(node) !== null) out.push(node);
+          else if (content) out.push(...this.blockChildren(content));
+          break;
+        }
+        case "AlternateContent": {
+          const taken = branch(node);
+          if (taken !== null) out.push(...this.blockChildren(taken));
+          else out.push(node);
+          break;
+        }
+        case "tcPr":
+        case "sectPr":
+        case "sdtPr":
+        case "bookmarkStart":
+        case "bookmarkEnd":
+        case "proofErr":
+        case "del":
+        case "moveFrom":
+          break;
+        default:
+          out.push(...this.blockChildren(node));
+      }
+    }
+    return out;
+  }
+
+  /** A `lastword:`-tagged sdt as the code or quote block it carries. */
+  private parseTaggedSdt(sdt: XmlNode): Block[] {
+    const tag = lastWordTag(sdt)!;
+    const content = el(sdt, "sdtContent");
+    if (!content) return [];
+    if (tag === SDT_TAG_QUOTE) return [{ type: "quote", blocks: this.parseBlocks(content, { insideQuote: true }) }];
+    const block: Any = { type: "code" };
+    if (tag.length > SDT_TAG_CODE.length + 1) block.language = tag.slice(SDT_TAG_CODE.length + 1);
+    block.text = els(content, "p").map((p) => plainText(this.parseParagraph(p).runs)).join("\n");
+    return [block as Block];
+  }
+
+  // ── Reports ──────────────────────────────────────────────────────────────
+
+  /** One more of a report kind at a place: counts only, never document text. */
+  private note(where: string, kind: UnrepresentedKind, count = 1): void {
+    const known = this.unrepresented.find((n) => n.where === where && n.kind === kind);
+    if (known !== undefined) known.count += count;
+    else this.unrepresented.push({ where, kind, count });
+  }
+
+  /**
+   * Markup the reader will not interpret, as the text in it: one paragraph per `w:p` that
+   * holds text, in document order, from one branch only. Reported as a `shape` the model
+   * did not keep, unless it holds nothing at all.
+   */
+  private textOfMarkup(alternate: XmlNode): Block[] {
+    if (alternate.children.length > 0) this.note(this.shapeWhere, "shape");
+    const texts = new Map<XmlNode | null, string>();
+    const walk = (node: XmlNode, paragraph: XmlNode | null): void => {
+      if (node.name === "AlternateContent") {
+        // One branch of every one, its fallback, else its first choice: no text twice.
+        const taken = node.children.find((c) => c.name === "Fallback") ?? node.children[0];
+        if (taken !== undefined) walk(taken, paragraph);
+        return;
+      }
+      if (node.name === "t" && node.ns === NS_W) {
+        texts.set(paragraph, (texts.get(paragraph) ?? "") + textOf(node));
+        return;
+      }
+      const inside = node.name === "p" && node.ns === NS_W ? node : paragraph;
+      for (const child of node.children) walk(child, inside);
+    };
+    walk(alternate, null);
+    return [...texts.values()].filter((text) => text !== "").map((text) => ({ type: "paragraph", runs: [{ text }] }) as Block);
+  }
+
+  // ── Paragraphs ───────────────────────────────────────────────────────────
+
+  private parseParagraph(p: XmlNode): Paragraph {
+    const pPr = el(p, "pPr");
+    const style = at(el(pPr, "pStyle"), "val") ?? "";
+    const numPr = el(pPr, "numPr");
+    const headingMatch = /^Heading([1-9])$/i.exec(style);
+    const outlineLvl = at(el(pPr, "outlineLvl"), "val");
+    const raw = headingMatch ? Number(headingMatch[1]) : outlineLvl !== undefined ? (parseInt(outlineLvl, 10) || 0) + 1 : null;
+
+    // Field markup that does not balance inside the paragraph is not tracked at all: it reads
+    // as its text, and says so.
+    const fieldsOff = !this.inBand && !fieldsBalance(p);
+    if (fieldsOff) this.note("/blocks", "structure-not-recovered");
+    const state: ParagraphState = { pageBreak: false, drawn: false, images: [], leading: [], seenText: false, field: null, fields: [], fieldsOff, fieldOverflow: 0, afterMark: false };
+    const segments: Run[][] = [[]];
+    const read = this.parseInline(p, undefined, state);
+    // A field still capturing at the paragraph's end: its text, as text.
+    for (const open of state.fields) if (open.token !== null && open.text !== "") read.push({ text: open.text });
+    const pieces = resolveBookmarks(read).map((piece) => {
+      const { [COLUMN_BREAK]: breaks, ...run } = piece;
+      if (breaks) segments.push([]);
+      else segments[segments.length - 1]!.push(run);
+      return run as Run;
+    });
+    return {
+      style,
+      props: paragraphPropsFrom(pPr),
+      level: raw === null ? null : Math.min(6, Math.max(1, raw)),
+      numPr: numPr
+        ? { numId: at(el(numPr, "numId"), "val") ?? "", ilvl: parseInt(at(el(numPr, "ilvl"), "val") ?? "0", 10) || 0 }
+        : null,
+      bottomBorder: el(el(pPr, "pBdr"), "bottom") !== undefined,
+      codeLanguage: legacyBookmarkLanguage(p),
+      runs: mergeRuns(pieces),
+      segments: segments.length > 1 ? segments.map(mergeRuns) : null,
+      images: state.images,
+      drawn: state.drawn,
+      leading: state.leading,
+      pageBreak: state.pageBreak,
+    };
   }
 
   // ── Runs ─────────────────────────────────────────────────────────────────
 
   /**
-   * The runs of a paragraph-like container. `state` is the paragraph's: it
-   * carries "the footnote's own mark was just read" from one w:r to the next,
-   * so the space after a footnote's number is stripped once.
+   * The runs of a paragraph-like container, through hyperlinks, insertions and any wrapper
+   * the reader does not know, so their text degrades instead of dropping. Pictures and the
+   * rest of what is not text go to `state`. Mirrors PHP `parseInlineContainer()`.
    */
-  private parseRuns(container: XmlNode, link: string | undefined, state: RunState = { afterMark: false }): Run[] {
-    const runs: Run[] = [];
+  private parseInline(container: XmlNode, link: string | undefined, state: ParagraphState): Piece[] {
+    const runs: Piece[] = [];
     for (const child of container.children) {
       switch (child.name) {
         case "r":
           // A list: one w:r holding text AND a footnote reference (another
           // producer's spelling) is two runs in the model.
-          runs.push(...this.runFrom(child, link, state));
+          runs.push(...this.parseRun(child, link, state));
           break;
         case "hyperlink": {
-          const rid = at(child, "id");
-          const rel = rid ? this.rels[rid] : undefined;
+          const rel = this.rels[at(child, "id") ?? ""];
           const anchor = at(child, "anchor");
           const url = rel?.external ? rel.target : anchor ? `#${anchor}` : undefined;
-          runs.push(...this.parseRuns(child, url ?? link, state));
+          runs.push(...this.parseInline(child, url ?? link, state));
           break;
         }
-        case "sdt": {
-          const content = el(child, "sdtContent");
-          if (content) runs.push(...this.parseRuns(content, link, state));
+        case "fldSimple": {
+          const token = fieldToken(at(child, "instr") ?? "");
+          const inner = this.parseInline(child, link, state);
+          if (token === "") {
+            runs.push(...inner);
+            break;
+          }
+          if (!this.inBand) {
+            // In body text an allow-listed field is a field run, its cached result the text.
+            const shown = inner.filter((piece) => piece[BOOKMARK] === undefined);
+            const { [COLUMN_BREAK]: _column, ...own } = shown[0] ?? { text: "" };
+            runs.push({ ...own, text: plainText(shown), field: own.field ?? token });
+            state.seenText = true;
+            break;
+          }
+          // The cached result's formatting, the field's token as text.
+          const { [COLUMN_BREAK]: _break, ...first } = inner[0] ?? { text: "" };
+          runs.push({ ...first, text: token });
+          state.seenText = true;
           break;
         }
-        case "ins":
-        case "smartTag":
-          runs.push(...this.parseRuns(child, link, state));
+        case "AlternateContent": {
+          const taken = this.mcDepth < MAX_MC_DEPTH ? branch(child) : null;
+          if (taken === null) {
+            state.images.push(...this.textOfMarkup(child));
+            break;
+          }
+          this.mcDepth++;
+          try {
+            runs.push(...this.parseInline(taken, link, state));
+          } finally {
+            this.mcDepth--;
+          }
+          break;
+        }
+        case "del":
+        case "moveFrom": // accepted: a deletion's text is dropped, a move's source too
+        case "pPr":
+        case "sdtPr":
+        case "proofErr":
+        case "commentRangeStart":
+        case "commentRangeEnd":
+          break;
+        case "bookmarkStart":
+        case "bookmarkEnd":
+          runs.push(...this.bookmarkMark(child));
           break;
         default:
-          break;
+          runs.push(...this.parseInline(child, link, state));
       }
     }
-    return mergeRuns(runs);
+    return runs;
+  }
+
+  /**
+   * A body bookmark's marker, when the bookmark is one the model takes: a name in its grammar
+   * (Word's hidden `_` ones are not), not the reserved code-language prefix, not a second of
+   * the same name ignoring case, and within the document's cap. A hidden bookmark's end is
+   * nothing, so it cannot cut a user bookmark's range.
+   */
+  private bookmarkMark(node: XmlNode): Piece[] {
+    if (this.inBand || this.inFootnote) return [];
+    const id = at(node, "id") ?? "";
+    if (node.name === "bookmarkEnd") return this.bookmarkIds.has(id) ? [{ text: "", [BOOKMARK]: { id, name: null } }] : [];
+    const name = at(node, "name") ?? "";
+    const key = foldCase(name);
+    if (this.bookmarkIds.has(id) || !Schema.isBookmarkName(name) || name.startsWith(Schema.BOOKMARK_RESERVED_PREFIX)) return [];
+    if (this.bookmarksSeen.has(key) || this.bookmarksSeen.size >= Schema.MAX_BOOKMARKS) return [];
+    this.bookmarksSeen.add(key);
+    this.bookmarkIds.add(id);
+    return [{ text: "", [BOOKMARK]: { id, name } }];
+  }
+
+  /** A run's children, each `mc:AlternateContent` replaced by the children of the one branch read. */
+  private runChildren(r: XmlNode, state: ParagraphState, depth = 0): XmlNode[] {
+    const out: XmlNode[] = [];
+    for (const node of r.children) {
+      if (node.name !== "AlternateContent") {
+        out.push(node);
+        continue;
+      }
+      const taken = this.mcDepth + depth < MAX_MC_DEPTH ? branch(node) : null;
+      if (taken !== null) out.push(...this.runChildren(taken, state, depth + 1));
+      else state.images.push(...this.textOfMarkup(node)); // too deep, or no branch it can read
+    }
+    return out;
   }
 
   /**
@@ -812,42 +1209,86 @@ export class DocxReader {
    * footnote run where it holds a `w:footnoteReference` (with the text either
    * side of it as runs of their own). Mirrors PHP `parseRun()`.
    */
-  private runFrom(r: XmlNode, link: string | undefined, state: RunState = { afterMark: false }): Run[] {
-    const out: Run[] = [];
+  private parseRun(r: XmlNode, link: string | undefined, state: ParagraphState): Piece[] {
+    const out: Piece[] = [];
     let text = "";
-    for (const child of r.children) {
-      if (child.name === "t") {
-        let piece = child.text;
-        // The space Word puts between a footnote's own mark and its text is
-        // the mark's, not the text's.
-        if (state.afterMark && piece !== "") {
-          if (piece[0] === " ") piece = piece.slice(1);
-          state.afterMark = false;
-        }
-        text += piece;
-      } else if (child.name === "footnoteRef") {
-        // A footnote's own number, inside footnotes.xml: Word draws it.
-        state.afterMark = true;
-      } else if (child.name === "footnoteReference") {
-        const note = this.footnoteRun(at(child, "id") ?? "");
-        if (note !== null) {
-          if (text !== "") {
-            out.push(this.runWith(text, r, link));
-            text = "";
+    const flush = (): void => {
+      if (text === "") return;
+      state.seenText = true;
+      out.push(this.runWith(text, r, link));
+      text = "";
+    };
+    for (const child of this.runChildren(r, state)) {
+      if (this.inBand && (child.name === "fldChar" || child.name === "instrText")) {
+        text += bandField(child, state);
+        continue;
+      }
+      if (child.name === "fldChar" || child.name === "instrText") {
+        const done = state.fieldsOff ? null : bodyField(child, state);
+        if (done === null) continue;
+        flush();
+        if (done.token !== null) out.push({ ...this.runWith(done.text, done.from ?? r, link), field: done.token });
+        continue;
+      }
+      switch (child.name) {
+        case "t": {
+          if (state.field !== null) break; // a header field's cached result, or its instruction's own text
+          const open = capturing(state);
+          if (open === false) break; // an instruction's own text, not the document's
+          if (open !== null) {
+            open.text += child.text;
+            open.from ??= r;
+            break;
           }
-          out.push(note);
+          let piece = child.text;
+          // The space Word puts between a footnote's own mark and its text is
+          // the mark's, not the text's.
+          if (state.afterMark && piece !== "") {
+            if (piece[0] === " ") piece = piece.slice(1);
+            state.afterMark = false;
+          }
+          text += piece;
+          break;
         }
-      } else if (child.name === "br" && at(child, "type") !== "page") text += "\n";
-      else if (child.name === "cr") text += "\n";
-      else if (child.name === "tab") {
-        if (state.afterMark) {
-          state.afterMark = false; // a tab after the mark is the mark's too
-          continue;
+        case "footnoteRef":
+          // A footnote's own number, inside footnotes.xml: Word draws it.
+          state.afterMark = true;
+          break;
+        case "footnoteReference": {
+          const note = this.footnoteRun(at(child, "id") ?? "");
+          if (note !== null) {
+            flush();
+            out.push(note);
+          }
+          break;
         }
-        text += "\t";
+        case "br":
+          if (at(child, "type") === "page") state.pageBreak = true;
+          else if (at(child, "type") === "column") {
+            // A run of its own, so the words either side never fuse.
+            flush();
+            out.push({ ...this.runWith("\n", r, link), [COLUMN_BREAK]: true });
+          } else text += "\n";
+          break;
+        case "cr":
+          text += "\n";
+          break;
+        case "tab":
+          if (state.afterMark) state.afterMark = false; // a tab after the mark is the mark's too
+          else text += "\t";
+          break;
+        case "drawing": {
+          state.drawn = true;
+          // A picture before a header's text -- a logo beside an address -- goes first.
+          const first = this.inBand && !state.seenText && text === "";
+          (first ? state.leading : state.images).push(...this.parseDrawing(child));
+          break;
+        }
+        default:
+          break;
       }
     }
-    if (text !== "") out.push(this.runWith(text, r, link));
+    flush();
     return out;
   }
 
@@ -980,7 +1421,7 @@ export class DocxReader {
 
         let cell: Record<string, unknown> | null = null;
         if (vMerge !== "continue") {
-          cell = { blocks: this.walkBody(tc.children, ctx) };
+          cell = { blocks: this.parseBlocks(tc, ctx) };
 
           const fill = at(el(tcPr, "shd"), "fill");
           // A header row's grey came FROM `header`, so it is attributable and
@@ -1034,9 +1475,11 @@ export class DocxReader {
 
     const blip = findFirst(frame, "blip");
     if (!blip) return this.parseChartDrawing(frame);
-    const rid = at(blip, "embed") ?? at(blip, "link");
+    // In a header or footer only an EMBEDDED picture is read: a linked one is a URL,
+    // and nothing here ever fetches.
+    const rid = this.inBand ? at(blip, "embed") : (at(blip, "embed") ?? at(blip, "link"));
     const rel = rid ? this.rels[rid] : undefined;
-    if (!rel) return [];
+    if (!rel || (this.inBand && rel.external)) return [];
 
     const target = rel.target.replace(/^\.\//, "");
     const partName = target.startsWith("/") ? target.slice(1) : `word/${target}`;
@@ -1044,6 +1487,13 @@ export class DocxReader {
     if (!media) return [];
 
     const ext = (partName.split(".").pop() ?? "").toLowerCase();
+    // A header or footer is where a customer's letterhead lives, so its pictures face the
+    // template letterhead's media checks: PNG or JPEG by name and by bytes, under the caps.
+    if (this.inBand) {
+      if (!["png", "jpg", "jpeg"].includes(ext) || !looksLike(ext, media)) return [];
+      if (media.length > MEDIA_LIMIT || this.bandMediaBytes + media.length > MEDIA_TOTAL_LIMIT) return [];
+      this.bandMediaBytes += media.length;
+    }
     const mime = ext === "png" ? "image/png" : ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : "image/png";
 
     const block: Any = { type: "image", src: `data:${mime};base64,${base64Encode(media)}` };
@@ -1096,45 +1546,228 @@ export class DocxReader {
   }
 }
 
-/** Twips between the margins: page width less left and right. Mirrors PHP `contentWidthOf()`. */
 /**
- * The body's sections in order, each by the `w:sectPr` describing it, the body's own
- * last; and how many sit inside a code or quote block, which are not read. Through the
- * same wrappers `walkBody()` reads through. PHP `DocxReader::sections()`.
+ * What the one-line band cannot hold from a header or footer part: its pictures (DrawingML,
+ * VML, embedded objects), and every block after the first paragraph that carries text or
+ * may hold blocks. Both zero: it is a one-line band.
  */
-function sectionsOf(body: XmlNode): { sections: (XmlNode | undefined)[]; nested: number } {
-  const sections: (XmlNode | undefined)[] = [];
-  let nested = 0;
-  const walk = (nodes: XmlNode[]): void => {
-    for (const node of nodes) {
-      switch (node.name) {
-        case "p": {
-          const sectPr = el(el(node, "pPr"), "sectPr");
-          if (sectPr) sections.push(sectPr);
-          break;
-        }
-        case "tbl":
-        case "sectPr":
-        case "bookmarkStart":
-        case "bookmarkEnd":
-        case "proofErr":
-          break;
-        case "sdt": {
-          const tag = at(el(el(node, "sdtPr"), "tag"), "val") ?? "";
-          const content = el(node, "sdtContent");
-          if (!content) break;
-          if (tag === SDT_TAG_CODE || tag.startsWith(SDT_TAG_CODE + ":") || tag === SDT_TAG_QUOTE) nested += sectionsIn(content);
-          else walk(content.children);
-          break;
-        }
-        default:
-          walk(node.children);
-      }
+function bandOverflow(root: XmlNode): [images: number, blocks: number] {
+  let images = 0;
+  const walk = (node: XmlNode): void => {
+    for (const child of node.children) {
+      if (["drawing", "pict", "object"].includes(child.name)) images++;
+      // mc:AlternateContent's fallback is the same picture again.
+      if (child.name !== "Fallback") walk(child);
     }
   };
-  walk(body.children);
-  sections.push(el(body, "sectPr"));
-  return { sections, nested };
+  walk(root);
+  let blocks = 0;
+  let first = true;
+  for (const node of root.children) {
+    if (node.name === "p") {
+      if (!first && phpTrim(textOf(node)) !== "") blocks++;
+      first = false;
+    } else if (["tbl", "sdt", "AlternateContent"].includes(node.name)) {
+      blocks++;
+    }
+  }
+  return [images, blocks];
+}
+
+/** Blocks without what a band refuses (`Schema.BAND_REFUSED_TYPES`), at any depth, counting images kept and charts dropped. */
+function bandBlocksOnly(blocks: Block[], count: { images: number; charts: number }): Block[] {
+  const out: Block[] = [];
+  for (const block of blocks as Any[]) {
+    if (block.type === "chart") count.charts++;
+    if ((Schema.BAND_REFUSED_TYPES as readonly string[]).includes(block.type)) continue;
+    if (block.type === "image") count.images++;
+    if (block.type === "quote") block.blocks = bandBlocksOnly(block.blocks, count);
+    if (block.type === "table") {
+      for (const row of block.rows) for (const cell of row.cells) cell.blocks = bandBlocksOnly(cell.blocks, count);
+    }
+    out.push(block);
+  }
+  return out;
+}
+
+/**
+ * One piece of a complex field in a header or footer: a field that is a token comes back as
+ * it, and its cached result ("1", the author's name) is skipped. Any other field keeps its
+ * cached result as text, as the body does. Mirrors PHP `bandField()`.
+ */
+function bandField(node: XmlNode, state: ParagraphState): string {
+  if (node.name === "instrText") {
+    if (typeof state.field === "string") state.field += node.text;
+    return "";
+  }
+  const type = at(node, "fldCharType");
+  if (type === "begin") {
+    state.field = "";
+  } else if (type === "separate" && typeof state.field === "string") {
+    const token = fieldToken(state.field);
+    state.field = token !== "" ? false : null;
+    return token;
+  } else if (type === "end") {
+    state.field = null;
+  }
+  return "";
+}
+
+/**
+ * One piece of a complex field in body text. Fields nest, so they are a stack. An allow-listed
+ * one not inside another is captured, and returned when its end arrives with its cached
+ * result; `token` null for anything else that ends, whose cached result stays text. A field
+ * inside another's instruction (an IF's PAGE) is the instruction's. Mirrors PHP `bodyField()`.
+ */
+function bodyField(node: XmlNode, state: ParagraphState): Pick<OpenField, "token" | "text" | "from"> | null {
+  const { fields } = state;
+  const top = fields[fields.length - 1];
+  if (node.name === "instrText") {
+    if (top !== undefined && !top.separated) top.instr += node.text;
+    return null;
+  }
+  const type = at(node, "fldCharType");
+  if (type === "begin") {
+    // The stack is walked for every piece of text, so a hostile file's depth is bounded.
+    if (fields.length >= MAX_FIELD_DEPTH) state.fieldOverflow++;
+    else fields.push({ instr: "", separated: false, token: null, text: "", from: null });
+    return null;
+  }
+  if (state.fieldOverflow > 0) {
+    if (type === "end") state.fieldOverflow--;
+    return null;
+  }
+  if (top === undefined) return null;
+  if (type === "separate") {
+    top.separated = true;
+    const token = fieldToken(top.instr);
+    if (token !== "" && fields.slice(0, -1).every((f) => f.separated && f.token === null)) top.token = token;
+    return null;
+  }
+  if (type !== "end") return null;
+  fields.pop();
+  return top.token !== null || fields.length === 0 ? top : null;
+}
+
+/** Where body text goes while fields are open: false when it is an instruction's, the capturing field, or null for plain text. */
+function capturing(state: ParagraphState): OpenField | false | null {
+  if (state.fields.some((f) => !f.separated)) return false;
+  return state.fields.find((f) => f.token !== null) ?? null;
+}
+
+/** Whether every complex field in the paragraph begins and ends in it. */
+function fieldsBalance(p: XmlNode): boolean {
+  let depth = 0;
+  for (const node of descendants(p)) {
+    if (node.name !== "fldChar") continue;
+    const type = at(node, "fldCharType");
+    if (type === "begin") depth++;
+    else if (type === "end" && --depth < 0) return false;
+  }
+  return depth === 0;
+}
+
+function holds(node: XmlNode, wanted: XmlNode): boolean {
+  for (const inner of descendants(node)) if (inner === wanted) return true;
+  return false;
+}
+
+const isTocInstruction = (instr: string): boolean => /^\s*TOC(?:\s|$)/i.test(instr);
+
+/** A TOC instruction's levels: `\o "1-n"`, clamped to 1-6, else the default. No other switch is read. */
+function tocLevels(instr: string): number {
+  const m = /\\o\s*(?:"\s*)?\d\s*-\s*(\d)/.exec(instr);
+  return m === null ? Schema.TOC_LEVELS_DEFAULT : Math.max(1, Math.min(Schema.MAX_HEADING_LEVEL, Number(m[1])));
+}
+
+/** Where a paragraph starts a table of contents: its levels, and the field's begin (or its w:fldSimple). */
+function tocStart(p: XmlNode): { levels: number; begin: XmlNode } | null {
+  let open: XmlNode | null = null;
+  let instr = "";
+  for (const node of descendants(p)) {
+    if (node.name === "fldSimple") {
+      const own = at(node, "instr") ?? "";
+      if (isTocInstruction(own)) return { levels: tocLevels(own), begin: node };
+    } else if (node.name === "fldChar") {
+      if (at(node, "fldCharType") === "begin") {
+        open = node;
+        instr = "";
+      } else if (open !== null && isTocInstruction(instr)) {
+        return { levels: tocLevels(instr), begin: open };
+      } else {
+        open = null;
+      }
+    } else if (node.name === "instrText" && open !== null) {
+      instr += textOf(node);
+    }
+  }
+  return null;
+}
+
+/** Where the TOC that `begin` opens ends: the container child holding its end, and the end; null when the container ends first. */
+function tocClose(children: XmlNode[], from: number, begin: XmlNode): { index: number; end: XmlNode } | null {
+  if (begin.name === "fldSimple") return { index: from, end: begin };
+  let depth = 0;
+  for (let index = from; index < children.length; index++) {
+    for (const node of descendants(children[index]!)) {
+      if (node.name !== "fldChar" || (depth === 0 && node !== begin)) continue;
+      const type = at(node, "fldCharType");
+      if (type === "begin") depth++;
+      else if (type === "end" && --depth === 0) return { index, end: node };
+    }
+  }
+  return null;
+}
+
+/**
+ * Bookmark markers back into runs: a bookmark whose start and end hold exactly one run of text
+ * (after merging) is that run's `bookmark`; any other -- one spanning differently formatted
+ * runs, or ending in a later paragraph -- is a point where it starts. Linear in a hostile
+ * paragraph of thousands: only the marker after each start is looked at. Mirrors PHP.
+ */
+function resolveBookmarks(pieces: Piece[]): Piece[] {
+  if (!pieces.some((piece) => piece[BOOKMARK] !== undefined)) return pieces;
+  const next: number[] = []; // the marker after each piece
+  let later = -1;
+  for (let i = pieces.length - 1; i >= 0; i--) {
+    next[i] = later;
+    if (pieces[i]![BOOKMARK] !== undefined) later = i;
+  }
+  const out: Piece[] = [];
+  for (let i = 0; i < pieces.length; i++) {
+    const mark = pieces[i]![BOOKMARK];
+    if (mark === undefined) out.push(pieces[i]!);
+    if (mark === undefined || mark.name === null) continue;
+    const end = next[i]!;
+    const close = end < 0 ? undefined : pieces[end]![BOOKMARK];
+    const inside = close?.name === null && close.id === mark.id ? mergeRuns(pieces.slice(i + 1, end)) : [];
+    const only = inside.length === 1 ? inside[0]! : null;
+    if (only !== null && only.text !== "" && only.field === undefined && !isNoteRun(only)) {
+      out.push({ ...only, bookmark: mark.name });
+      i = end;
+    } else {
+      out.push({ text: "", bookmark: mark.name });
+    }
+  }
+  return out;
+}
+
+/** The sdt's tag when it is one of ours: `lastword:code[:{lang}]` or `lastword:quote`. */
+function lastWordTag(sdt: XmlNode): string | null {
+  const tag = at(el(el(sdt, "sdtPr"), "tag"), "val") ?? "";
+  return tag === SDT_TAG_QUOTE || tag === SDT_TAG_CODE || tag.startsWith(`${SDT_TAG_CODE}:`) ? tag : null;
+}
+
+/** The code language of a PHP last-word <=0.1.x `LastWordCode_{lang}` bookmark, or null. */
+function legacyBookmarkLanguage(p: XmlNode): string | null {
+  const prefix = "LastWordCode_";
+  const name = p.children.map((c) => (c.name === "bookmarkStart" ? (at(c, "name") ?? "") : "")).find((n) => n.startsWith(prefix) && n.length > prefix.length);
+  return name === undefined ? null : name.slice(prefix.length);
+}
+
+/** Concatenated visible text of a paragraph (tabs and soft breaks included). */
+function plainText(runs: Run[]): string {
+  return runs.map((r) => r.text).join("");
 }
 
 /** Section breaks at any block level under a node. A walk: this nesting is attacker-supplied. */
@@ -1154,26 +1787,6 @@ function sectionsIn(root: XmlNode): number {
     }
   }
   return count;
-}
-
-/**
- * Turns the walk's section markers into breaks, each report at the block it belongs to.
- * The paragraph the writer closes an empty last section with is not the author's either.
- */
-function finishSections(walked: Block[], unrepresented: { where: string; kind: "layout-not-preserved"; count: number }[]): Block[] {
-  const out: Block[] = [];
-  walked.forEach((block, i) => {
-    if ((block as Any).type !== SECTION_END) {
-      if (isEmptyParagraph(block) && i === walked.length - 1 && (walked[i - 1] as Any)?.type === SECTION_END) return;
-      out.push(block);
-      return;
-    }
-    const plan = (block as Any).plan as SectionPlan | undefined;
-    if (plan === undefined) return;
-    if (plan.dropped > 0) unrepresented.push({ where: `/blocks/${out.length}`, kind: "layout-not-preserved", count: plan.dropped });
-    if (plan.break !== null) out.push({ type: "pageBreak", page: plan.break } as Block);
-  });
-  return out;
 }
 
 /**
@@ -1204,17 +1817,99 @@ function pageChange(from: Record<string, unknown>, to: Record<string, unknown>, 
     else if (band === undefined && previous !== undefined && !(Array.isArray(previous.blocks) && previous.blocks.length === 0)) out[key] = { blocks: [] };
   }
   if (JSON.stringify(to.border) !== JSON.stringify(from.border)) out.border = to.border ?? { style: "none" };
+  const columns = to.columns ?? { count: 1 };
+  if (JSON.stringify(columns) !== JSON.stringify(from.columns ?? { count: 1 })) out.columns = columns;
   return out;
 }
 
 /** What the first section asks for that the model cannot hold. */
 function droppedByFirstSection(sectPr: XmlNode | undefined): number {
-  return (columns(sectPr) > 1 ? 1 : 0) + (restarts(sectPr, false) ? 1 : 0) + (paperKnown(sectPr) ? 0 : 1);
+  return parseColumns(sectPr).dropped + (restarts(sectPr, false) ? 1 : 0) + (paperKnown(sectPr) ? 0 : 1);
 }
 
-/** `w:cols w:num`, 1 when absent. */
-function columns(sectPr: XmlNode | undefined): number {
-  return numAttr(el(sectPr, "cols"), "num") ?? 1;
+/**
+ * A section's `w:cols` (ISO/IEC 29500-1 17.6.4) as the model's `columns`, or null for one
+ * column, and how many settings had to change to get there (0 or 1). Unequal columns are the
+ * `w:col` children unless `w:equalWidth` is on; Word writes them with no `w:num`. What the
+ * model cannot hold degrades to the nearest it can, as the repairer makes it, and never by
+ * dropping text. At most `MAX_COLUMNS` + 1 `w:col` are looked at: the children are
+ * attacker-supplied. Mirrors PHP `parseColumns()`.
+ */
+function parseColumns(sectPr: XmlNode | undefined): { columns: Record<string, unknown> | null; dropped: number } {
+  const cols = el(sectPr, "cols");
+  if (cols === undefined) return { columns: null, dropped: 0 };
+  const twips = (v: string | undefined): number | null => (v !== undefined && /^\s*-?\d{1,9}\s*$/.test(v) ? Number(v) : null);
+  let degraded = false;
+
+  const children: XmlNode[] = [];
+  let tooMany = false;
+  for (const node of cols.children) {
+    if (node.name !== "col") continue;
+    if (children.length === Schema.MAX_COLUMNS) {
+      tooMany = true;
+      break;
+    }
+    children.push(node);
+  }
+  const equalAttr = at(cols, "equalWidth");
+  let equal = children.length === 0 || (equalAttr !== undefined && toggleOn(equalAttr));
+
+  const num = at(cols, "num")?.trim();
+  let count = equal ? 1 : children.length;
+  if (num !== undefined) {
+    count = /^-?\d+$/.test(num) ? Number(num) : 0;
+    if (count < 1) {
+      degraded = true;
+      count = 1;
+    }
+  }
+  if (tooMany && !equal) {
+    degraded = true;
+    equal = true;
+    if (num === undefined) count = 1;
+  }
+  if (count > Schema.MAX_COLUMNS) {
+    degraded = true;
+    count = Schema.MAX_COLUMNS;
+  }
+
+  let columns: Record<string, unknown> = { count };
+  if (!equal && children.length !== count) {
+    degraded = true; // fewer w:col than w:num: equal columns at w:num
+    equal = true;
+  }
+  if (!equal && count > 1) {
+    const widths = children.map((col) => twips(at(col, "w")));
+    const gaps = children.slice(0, -1).map((col) => (at(col, "space") === undefined ? 0 : twips(at(col, "space"))));
+    if (widths.some((w) => w === null || w < Schema.MIN_COLUMN_WIDTH * 20) || gaps.some((g) => g === null || g < 0)) {
+      degraded = true;
+      equal = true;
+    } else {
+      columns.widths = widths.map((w) => w! / 20);
+      const spaces = gaps.map((g) => g! / 20);
+      if (new Set(spaces).size > 1) columns.spaces = spaces;
+      else if (spaces[0] !== Schema.COLUMN_SPACE_DEFAULT) columns.space = spaces[0];
+    }
+  }
+  if (equal && count > 1) {
+    const spaceAttr = at(cols, "space");
+    let space = spaceAttr === undefined ? 720 : twips(spaceAttr);
+    if (space === null || space < 0) {
+      degraded = true;
+      space = 720;
+    }
+    if (space !== 720) columns.space = space / 20;
+  }
+  if (count > 1) {
+    const sep = at(cols, "sep");
+    if (sep !== undefined && toggleOn(sep)) columns.separator = true;
+    const fitted = fitColumns(columns, contentWidthOf(sectPr));
+    if (fitted !== columns) {
+      degraded = true;
+      columns = fitted;
+    }
+  }
+  return { columns: columnCount(columns) > 1 ? columns : null, dropped: degraded ? 1 : 0 };
 }
 
 /** `w:pgNumType w:start`: a first section starting at 1 changes nothing; any later start is a restart. */
@@ -1270,6 +1965,7 @@ function pageDecoration(sectPr: XmlNode, document: XmlNode | null): Record<strin
   return out;
 }
 
+/** Twips between the margins: page width less left and right. Mirrors PHP `contentWidthOf()`. */
 function contentWidthOf(sectPr: XmlNode | undefined): number {
   if (!sectPr) return 9360;
   const num = (v: string | undefined, d: number): number => (v !== undefined && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Math.trunc(Number(v)) : d);
@@ -1322,12 +2018,6 @@ function paragraphPropsFrom(pPr: XmlNode | undefined): Record<string, unknown> {
 }
 
 /** A paragraph carrying no runs and no properties — the adjacent-table pad. */
-/** A paragraph with no runs, whatever its spacing says: nothing an author could lose. */
-function holdsNothing(block: Block): boolean {
-  const b = block as Any;
-  return b?.type === "paragraph" && Array.isArray(b.runs) && b.runs.length === 0;
-}
-
 function isEmptyParagraph(block: Block | undefined): boolean {
   const b = block as Any;
   return (
@@ -1449,16 +2139,7 @@ function onFlag(node: XmlNode | undefined): boolean {
   return val === undefined || !["0", "false", "none", "off"].includes(val);
 }
 
-/** Depth-first search for all descendants with the given local name. */
-function findAll(node: XmlNode, name: string): XmlNode[] {
-  const out: XmlNode[] = [];
-  for (const child of node.children) {
-    if (child.name === name) out.push(child);
-    out.push(...findAll(child, name));
-  }
-  return out;
-}
-
+/** Depth-first search for the first descendant with the given local name. */
 function findFirst(node: XmlNode | undefined, name: string): XmlNode | undefined {
   if (!node) return undefined;
   for (const child of node.children) {
@@ -1473,12 +2154,12 @@ function findFirst(node: XmlNode | undefined, name: string): XmlNode | undefined
 export function mergeRuns(runs: Run[]): Run[] {
   const out: Run[] = [];
   for (const run of runs) {
-    // A footnote run's text is always "", and it is never merged: two
-    // identical footnotes in a row are two footnotes.
-    const isNote = isNoteRun(run);
-    if (run.text === "" && !isNote) continue;
+    // A footnote's or a field's run is never merged: two in a row are two. A bookmark or a
+    // field with no text is still there.
+    const alone = isNoteRun(run) || run.field !== undefined;
+    if (run.text === "" && !alone && run.bookmark === undefined) continue;
     const prev = out[out.length - 1];
-    if (prev && !isNote && !isNoteRun(prev) && sameProps(prev, run)) {
+    if (prev && !alone && !isNoteRun(prev) && prev.field === undefined && sameProps(prev, run)) {
       prev.text += run.text;
     } else {
       out.push({ ...run });
@@ -1489,12 +2170,6 @@ export function mergeRuns(runs: Run[]): Run[] {
 
 function isNoteRun(run: Run): boolean {
   return Object.prototype.hasOwnProperty.call(run, "footnote") && run.footnote !== undefined;
-}
-
-/** What one paragraph's runs carry from one w:r to the next. */
-interface RunState {
-  /** A footnote's own mark was just read: the space or tab after it is the mark's. */
-  afterMark: boolean;
 }
 
 /** The target of the first non-external relationship whose type ends `/${type}`, or null. Mirrors PHP. */
@@ -1519,7 +2194,7 @@ function sameProps(a: Run, b: Run): boolean {
   // one's formatting — so it grows whenever the run model does.
   const keys = [
     "bold", "italic", "underline", "strike", "code", "link", "color", "highlight",
-    "smallCaps", "size", "font", "letterSpacing",
+    "smallCaps", "size", "font", "letterSpacing", "bookmark",
   ] as const;
   return keys.every((k) => (a[k] ?? undefined) === (b[k] ?? undefined));
 }
@@ -1547,11 +2222,4 @@ function buildTree(flat: FlatListItem[]): ListItem[] {
     lastAtDepth.length = depth + 1;
   }
   return root;
-}
-
-/** Keep `language` before `text` for stable JSON output (cosmetic only). */
-function orderCodeKeys(block: Block): Block {
-  const b = block as Any;
-  if (b.language === undefined) return block;
-  return { type: "code", language: b.language, text: b.text } as Block;
 }

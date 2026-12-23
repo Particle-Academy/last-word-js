@@ -6,7 +6,7 @@
 
 import agentGuide from "./agent-guide.json";
 import { SchemaException, UnsupportedFormatException } from "./exceptions";
-import { DocxTemplate } from "./writer/docx-template";
+import { DocxTemplate, type TemplatePartName } from "./writer/docx-template";
 import { readFileBounded } from "./reader/file-input";
 import { TemplateException } from "./exceptions";
 import { fromMarkdown } from "./markdown/from-markdown";
@@ -23,9 +23,12 @@ import { OdtReader } from "./reader/odt-reader";
 import { RtfReader } from "./reader/rtf-reader";
 import { Repairer } from "./schema/repairer";
 import { Schema } from "./schema/schema";
-import type { Block, Doc, ListItem, RepairResult, ValidationError, WriteResult } from "./schema/types";
+import { columnCount } from "./schema/columns";
+import { isPlainObject } from "./util";
+import type { Doc, RepairResult, ValidationError, WriteResult } from "./schema/types";
 import { Validator } from "./schema/validator";
 import { DocxWriter } from "./writer/docx-writer";
+import { allRuns, foldCase, mapRuns } from "./schema/run-walk";
 import { NamedImages, type ImageOptions } from "./writer/named-images";
 import { convert as convertOfficeTemplate, type SourceKind } from "./zip/office-template";
 
@@ -53,9 +56,19 @@ function assertValid(doc: Any, validator: Validator = new Validator()): void {
  * Write options. `template` is a `.dotx`/`.docx`: bytes anywhere, or a filesystem
  * path through `Agent.write()` (Node only — `toBytes()` is universal and a
  * browser has no filesystem).
+ *
+ * - `templateParts`: which parts of `template` to take, from `styles` (the default,
+ *   with the theme), `headers`, `footers` and `page` (size, margins and gutter): its
+ *   letterhead. A `header` or `footer` the document sets replaces the template's of
+ *   that kind entirely; `page.size`, `page.orientation` and each margin win one by one.
+ *   The template's body text is never taken.
+ * - `templateFirstPageOnly`: the letterhead on page 1 only. The header and footer taken
+ *   become Word's first-page ones, and later pages show the document's own.
  */
 export type WriteOptions = {
   template?: Uint8Array | string;
+  templateParts?: readonly TemplatePartName[];
+  templateFirstPageOnly?: boolean;
 } & ImageOptions;
 
 /** A validator that knows the names of the images the host registered (CC-fancy-0039). */
@@ -101,7 +114,65 @@ function templateFrom(options?: WriteOptions): DocxTemplate | undefined {
 
   if (template.length === 0) return undefined;
 
-  return DocxTemplate.open(template);
+  const firstPageOnly = options?.templateFirstPageOnly ?? false;
+  if (typeof firstPageOnly !== "boolean") throw new TemplateException("templateFirstPageOnly must be true or false.");
+  return DocxTemplate.open(template, options?.templateParts ?? undefined, firstPageOnly);
+}
+
+/**
+ * A read document without internal links to bookmarks it does not have, and with the rest
+ * spelt as their bookmark is. Word files link to Word's hidden bookmarks (`_Toc`, `_Ref`) or
+ * to nothing at all, and the .odt, .rtf and .doc readers read no bookmarks: such a link keeps
+ * its text and is counted in `unrepresented`, so what is read always validates and writes.
+ * Mirrors PHP `Agent::withoutDanglingLinks()`.
+ */
+function withoutDanglingLinks(doc: Doc): Doc {
+  const runs = allRuns(doc);
+  if (!runs.some(({ run }) => typeof run.link === "string" && run.link.startsWith("#"))) return doc;
+  const names = new Map<string, string>();
+  for (const { run, where } of runs) {
+    if (where !== "body" || !Schema.isBookmarkName(run.bookmark) || names.has(foldCase(run.bookmark))) continue;
+    names.set(foldCase(run.bookmark), run.bookmark);
+  }
+  const dropped = new Map<string, number>();
+  const out = mapRuns(doc, (run, _path, where) => {
+    if (typeof run.link !== "string" || !run.link.startsWith("#")) return run;
+    const name = names.get(foldCase(run.link.slice(1)));
+    if (name !== undefined) return { ...run, link: `#${name}` };
+    const at = where === "band" ? "/page" : "/blocks";
+    dropped.set(at, (dropped.get(at) ?? 0) + 1);
+    const { link: _link, ...rest } = run;
+    return rest;
+  }) as Doc;
+  if (dropped.size > 0) out.unrepresented = [...(out.unrepresented ?? []), ...[...dropped].map(([where, count]) => ({ where, kind: "link", count }))];
+  return out;
+}
+
+/** The document a supported file holds, read by the reader its content calls for. */
+function readAny(bytes: Uint8Array): Doc {
+  const format = detectFormat(bytes);
+  switch (format) {
+    case Format.DOCX:
+      return new DocxReader().read(bytes);
+    case Format.ODT:
+      return new OdtReader().read(bytes);
+    case Format.RTF:
+      return new RtfReader().read(bytes);
+    case Format.DOC:
+      // A compound file: DocReader reads a Word document and names anything
+      // else (.xls, .ppt, .msg) itself, because only the container knows.
+      return new DocReader().read(bytes);
+    case Format.UNKNOWN:
+      throw new UnsupportedFormatException(
+        Format.UNKNOWN,
+        "Agent.read() could not recognise these bytes as a document. It reads .docx, .doc (Word 97-2003), .odt and .rtf.",
+      );
+    default:
+      throw new UnsupportedFormatException(
+        format,
+        `This is a .${format} file, not a word-processing document. Agent.read() reads .docx, .doc (Word 97-2003), .odt and .rtf.`,
+      );
+  }
 }
 
 export const Agent = {
@@ -156,9 +227,9 @@ export const Agent = {
    * supplied from the built-in set, because a `w:pStyle` naming an undefined
    * style renders UNSTYLED in Word rather than erroring.
    *
-   * NOT taken from the template: `w:sectPr` (page size, margins, headers,
-   * footers), `word/numbering.xml` (this document's lists reference numbering ids
-   * defined here) and `word/settings.xml`. So list markers and page setup stay
+   * NOT taken from the template unless `options.templateParts` names them: `w:sectPr`
+   * (page size, margins, headers, footers). Never taken: `word/numbering.xml` (this document's lists reference numbering ids
+   * defined here) and `word/settings.xml`. So list markers stay
    * ours; the typography, colours and theme are the template's.
    *
    * An unusable template throws `TemplateException` rather than falling back — a
@@ -222,30 +293,7 @@ export const Agent = {
    * `Error` for a file in a supported format that is damaged.
    */
   read(input: Uint8Array | ArrayBuffer): Doc {
-    const bytes = toU8(input);
-    const format = detectFormat(bytes);
-    switch (format) {
-      case Format.DOCX:
-        return new DocxReader().read(bytes);
-      case Format.ODT:
-        return new OdtReader().read(bytes);
-      case Format.RTF:
-        return new RtfReader().read(bytes);
-      case Format.DOC:
-        // A compound file: DocReader reads a Word document and names anything
-        // else (.xls, .ppt, .msg) itself, because only the container knows.
-        return new DocReader().read(bytes);
-      case Format.UNKNOWN:
-        throw new UnsupportedFormatException(
-          Format.UNKNOWN,
-          "Agent.read() could not recognise these bytes as a document. It reads .docx, .doc (Word 97-2003), .odt and .rtf.",
-        );
-      default:
-        throw new UnsupportedFormatException(
-          format,
-          `This is a .${format} file, not a word-processing document. Agent.read() reads .docx, .doc (Word 97-2003), .odt and .rtf.`,
-        );
-    }
+    return withoutDanglingLinks(readAny(toU8(input)));
   },
 
   /**
@@ -295,11 +343,6 @@ export const Agent = {
     const title = String(doc?.title ?? "Untitled");
     const blocks: Any[] = Array.isArray(doc?.blocks) ? doc.blocks : [];
 
-    const counts: Record<string, number> = {};
-    for (const block of blocks) {
-      const type = String(block?.type ?? "unknown");
-      counts[type] = (counts[type] ?? 0) + 1;
-    }
 
     const lines = [`Doc: ${title}`];
     // A document whose page setup changes partway, as fine-print's describe() says it.
@@ -308,21 +351,45 @@ export const Agent = {
       const shapes = stretches.map((s) => ((s.doc.page as Any)?.orientation === "landscape" ? "landscape" : "portrait"));
       lines.push(`Stretches: ${stretches.length} (${shapes.join(", ")})`);
     }
-    lines.push(`Blocks: ${blocks.length}`);
-    const keys = Object.keys(counts);
-    if (keys.length > 0) {
-      lines.push("Kinds: " + keys.map((type) => `${counts[type]} ${type}`).join(", "));
+    const columns = stretches.map((s) => columnCount((s.doc.page as Any)?.columns));
+    const columnBreaks = blocks.filter((b) => b?.type === "columnBreak").length;
+    const continuous = blocks.filter((b) => b?.type === "pageBreak" && b.page?.start === "continuous").length;
+    if (Math.max(...columns) > 1 || columnBreaks > 0 || continuous > 0) {
+      lines.push(`Columns: ${columns.join(", ")} (by stretch); column breaks: ${columnBreaks}; continuous breaks: ${continuous}`);
     }
-    lines.push(`Words: ${countWords(blocks)}`);
+    lines.push(`Blocks: ${blocks.length}`);
+    if (blocks.length > 0) lines.push(`Kinds: ${kindCounts(blocks)}`);
+    lines.push(`Words: ${countWords(doc)}`);
 
-    // What read() dropped, in PHP's words.
+    // Not blocks, and what an agent editing the document must not break.
+    const runs = allRuns({ ...doc, blocks });
+    const bookmarks = runs.filter(({ run, where }) => where === "body" && typeof run.bookmark === "string").map(({ run }) => run.bookmark as string);
+    const links = runs.filter(({ run }) => typeof run.link === "string" && run.link.startsWith("#")).length;
+    const fields = runs.filter(({ run }) => typeof run.field === "string").length;
+    if (bookmarks.length > 0 || links > 0 || fields > 0) {
+      const shown = bookmarks.slice(0, 10).join(", ") + (bookmarks.length > 10 ? ", ..." : "");
+      lines.push(`Bookmarks: ${bookmarks.length}${bookmarks.length > 0 ? ` (${shown})` : ""}; internal links: ${links}; fields: ${fields}`);
+    }
+
+    // A header or footer that holds blocks -- a letterhead's logo and address.
+    for (const kind of Schema.PAGE_BANDS) {
+      const inside = (doc?.page as Any)?.[kind]?.blocks;
+      if (Array.isArray(inside)) lines.push(`Page ${kind}: ${inside.length} blocks${inside.length > 0 ? ` (${kindCounts(inside)})` : ""}`);
+    }
+
+    // What read() found and could not represent, in PHP's words. Section settings get their
+    // own line: writing onto the original as a template carries only its last section.
+    const notes: string[] = [];
     let sectionNotes = 0;
     for (const note of Array.isArray(doc?.unrepresented) ? doc.unrepresented : []) {
-      if (note?.kind === "layout-not-preserved" && Number.isInteger(note.count)) sectionNotes += note.count;
+      if (typeof note?.where !== "string" || typeof note.kind !== "string" || !Number.isInteger(note.count)) continue;
+      if (note.kind === "layout-not-preserved") sectionNotes += note.count;
+      else notes.push(`${note.where}: ${note.count} ${note.kind}`);
     }
+    if (notes.length > 0) lines.push(`Not represented (kept only by writing onto the original as a template): ${notes.join(", ")}`);
     if (sectionNotes > 0) {
       lines.push(
-        `Layout not preserved: ${sectionNotes} section setting${sectionNotes === 1 ? "" : "s"} dropped (columns, odd or even starts, continuous breaks, page-number restarts, unknown paper)`,
+        `Layout not preserved: ${sectionNotes} section setting${sectionNotes === 1 ? "" : "s"} dropped (odd or even starts, what a continuous break changes besides columns, columns or column breaks the model cannot hold, page-number restarts, unknown paper)`,
       );
     }
 
@@ -431,43 +498,39 @@ export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind 
   return Agent.convertTemplate(input, to);
 }
 
-/** Prose word count: every run in headings, paragraphs, lists, tables, quotes. */
-function countWords(blocks: Block[]): number {
-  let text = "";
-  const visitRuns = (runs: Any[] | undefined): void => {
-    for (const run of runs ?? []) {
-      if (typeof run?.text === "string") text += run.text + " ";
+/** Block types by first appearance: "2 paragraph, 1 table". */
+function kindCounts(blocks: Any[]): string {
+  const counts = new Map<string, number>();
+  for (const block of blocks) {
+    const type = String(block?.type ?? "unknown");
+    counts.set(type, (counts.get(type) ?? 0) + 1);
+  }
+  return [...counts].map(([type, n]) => `${n} ${type}`).join(", ");
+}
+
+/** Words a reader of the document sees: the title, every run, and code. Mirrors PHP `countWords()`. */
+function countWords(doc: Any): number {
+  const text: string[] = typeof doc?.title === "string" ? [doc.title] : [];
+  const list = (value: Any): Any[] => (Array.isArray(value) ? value : []);
+  const runs = (value: Any): void => {
+    for (const run of list(value)) if (typeof run?.text === "string") text.push(run.text);
+  };
+  const items = (value: Any): void => {
+    for (const item of list(value)) {
+      runs(item?.runs);
+      items(item?.children);
     }
   };
-  const visitItems = (items: ListItem[] | undefined): void => {
-    for (const item of items ?? []) {
-      visitRuns(item.runs as Any[]);
-      visitItems(item.children);
+  const visit = (value: Any): void => {
+    for (const block of list(value)) {
+      if (!isPlainObject(block)) continue;
+      runs(block.runs);
+      if (typeof block.text === "string") text.push(block.text);
+      visit(block.blocks);
+      items(block.items);
+      for (const row of list(block.rows)) for (const cell of list(row?.cells)) visit(cell?.blocks);
     }
   };
-  const visit = (list: Any[]): void => {
-    for (const block of list ?? []) {
-      switch (block?.type) {
-        case "heading":
-        case "paragraph":
-          visitRuns(block.runs);
-          break;
-        case "list":
-          visitItems(block.items);
-          break;
-        case "table":
-          for (const row of block.rows ?? []) {
-            for (const cell of row?.cells ?? []) visit(cell?.blocks ?? []);
-          }
-          break;
-        case "quote":
-          visit(block.blocks ?? []);
-          break;
-        default:
-          break;
-      }
-    }
-  };
-  visit(blocks as Any[]);
-  return text.split(/\s+/).filter(Boolean).length;
+  visit(doc?.blocks);
+  return text.join(" ").split(/\s+/).filter(Boolean).length;
 }

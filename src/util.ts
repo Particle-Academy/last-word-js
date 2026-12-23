@@ -12,6 +12,16 @@ export function isNumeric(v: unknown): boolean {
   return /^\s*[+-]?(\d+(\.\d+)?|\.\d+)([eE][+-]?\d+)?$/.test(v);
 }
 
+/** PHP's `(bool)` cast, which differs from JavaScript's on `"0"` and an empty list. */
+export function phpTruthy(v: unknown): boolean {
+  return Boolean(v) && v !== "0" && !(typeof v === "object" && Object.keys(v as object).length === 0);
+}
+
+/** PHP's `(int) round()`: halves go away from zero, where `Math.round` sends them up. */
+export function phpRound(v: number): number {
+  return v < 0 ? -Math.round(-v) : Math.round(v);
+}
+
 /** structuredClone with JSON fallback. */
 export function clone<T>(v: T): T {
   return typeof structuredClone === "function"

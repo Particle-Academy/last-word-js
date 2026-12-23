@@ -1,16 +1,30 @@
 /**
  * Tiny isomorphic XML parser — enough to read OOXML parts (replacing PHP's
  * SimpleXML). Namespace prefixes are stripped so nodes/attributes are queried
- * by local name, matching how the PHP reader accesses SimpleXML.
+ * by local name, matching how the PHP reader accesses SimpleXML; an element keeps its
+ * namespace for the few places that must tell two of the same name apart.
  */
 
-import { MAX_DEPTH, prologDeclaresDoctype, scanAttributes } from "./part-xml";
+import { MAX_DEPTH, NamespaceScope, prologDeclaresDoctype, scanAttributes } from "./part-xml";
 
 export interface XmlNode {
   name: string;
   attrs: Record<string, string>;
   children: XmlNode[];
   text: string;
+  /** The element's namespace URI, "" when it has none. */
+  ns: string;
+  scope: NamespaceScope;
+}
+
+/** The namespace a prefix names where this element is, "" when none does. */
+export function namespaceOf(node: XmlNode, prefix: string): string {
+  return node.scope.get(prefix) ?? "";
+}
+
+/** All the text under an element, as DOM `textContent`. */
+export function textOf(node: XmlNode): string {
+  return node.text + node.children.map(textOf).join("");
 }
 
 function localName(name: string): string {
@@ -57,14 +71,16 @@ function findTagEnd(src: string, from: number): number {
   return src.length;
 }
 
-function parseTag(inner: string): { name: string; attrs: Record<string, string> } {
+function parseTag(inner: string, outer: NamespaceScope): Pick<XmlNode, "name" | "attrs" | "ns" | "scope"> {
   const trimmed = inner.trim();
   let i = 0;
   while (i < trimmed.length && !/\s/.test(trimmed[i]!)) i++;
   const name = trimmed.slice(0, i);
   const attrs: Record<string, string> = {};
-  for (const [key, raw] of scanAttributes(trimmed, i)) attrs[localName(key)] = unescapeXml(raw);
-  return { name, attrs };
+  const raw = scanAttributes(trimmed, i).map(([key, value]) => [key, unescapeXml(value)] as const);
+  for (const [key, value] of raw) attrs[localName(key)] = value;
+  const scope = outer.inside(raw);
+  return { name: localName(name), attrs, ns: scope.of(name) ?? "", scope };
 }
 
 /** The part's root element, or null when it is empty or refused: see `part-xml.ts`. */
@@ -72,7 +88,7 @@ export function parseXml(src: string): XmlNode | null {
   if (prologDeclaresDoctype(src)) return null;
   let i = 0;
   const n = src.length;
-  const root: XmlNode = { name: "#root", attrs: {}, children: [], text: "" };
+  const root: XmlNode = { name: "#root", attrs: {}, children: [], text: "", ns: "", scope: new NamespaceScope() };
   const stack: XmlNode[] = [root];
 
   while (i < n) {
@@ -105,11 +121,12 @@ export function parseXml(src: string): XmlNode | null {
       const end = findTagEnd(src, i + 1);
       const tagContent = src.slice(i + 1, end);
       const selfClosing = tagContent.endsWith("/");
-      const { name, attrs } = parseTag(selfClosing ? tagContent.slice(0, -1) : tagContent);
+      const parent = stack[stack.length - 1]!;
+      const tag = parseTag(selfClosing ? tagContent.slice(0, -1) : tagContent, parent.scope);
       // The root is stack[0]'s child, so the stack holds one entry per open level.
       if (stack.length > MAX_DEPTH) return null;
-      const node: XmlNode = { name: localName(name), attrs, children: [], text: "" };
-      stack[stack.length - 1]!.children.push(node);
+      const node: XmlNode = { ...tag, children: [], text: "" };
+      parent.children.push(node);
       if (!selfClosing) stack.push(node);
       i = end + 1;
     } else {
@@ -131,6 +148,16 @@ export function el(node: XmlNode | null | undefined, name: string): XmlNode | un
 /** All child elements with the given local name. */
 export function els(node: XmlNode | null | undefined, name: string): XmlNode[] {
   return node ? node.children.filter((c) => c.name === name) : [];
+}
+
+/** Every element under a node, in document order, the node itself aside. */
+export function* descendants(node: XmlNode): Generator<XmlNode> {
+  const stack = [...node.children].reverse();
+  while (stack.length > 0) {
+    const next = stack.pop()!;
+    yield next;
+    for (let i = next.children.length - 1; i >= 0; i--) stack.push(next.children[i]!);
+  }
 }
 
 /** Attribute by local name, or undefined. */

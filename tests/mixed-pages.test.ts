@@ -257,18 +257,18 @@ describe("the reader", () => {
     ["nextPage", PORTRAIT, [{ type: "pageBreak", page: {} }], []],
     ["oddPage", PORTRAIT, [{ type: "pageBreak", page: {} }], [NOTE]],
     ["evenPage", LANDSCAPE, [{ type: "pageBreak", page: { orientation: "landscape" } }], [NOTE]],
-    ["continuous", PORTRAIT, [], [NOTE]],
+    ["continuous", PORTRAIT, [{ type: "pageBreak", page: { start: "continuous" } }], []],
     ["continuous", LANDSCAPE, [{ type: "pageBreak", page: { orientation: "landscape" } }], []],
     ["continuous", '<w:pgSz w:w="11906" w:h="16838"/>', [{ type: "pageBreak", page: { size: "a4" } }], []],
-    ["continuous", PORTRAIT + MARGINS, [], [NOTE]],
-    ["continuous", `${PORTRAIT}<w:cols w:num="2"/>`, [], [NOTE]],
+    ["continuous", PORTRAIT + MARGINS, [{ type: "pageBreak", page: { start: "continuous" } }], [NOTE]],
+    ["continuous", `${PORTRAIT}<w:cols w:num="2"/>`, [{ type: "pageBreak", page: { start: "continuous", columns: { count: 2 } } }], []],
   ])("maps a %s start %#", (type, following, breaks, notes) => {
     const doc: Any = Agent.read(docx(P + ends(PORTRAIT) + P + `<w:sectPr><w:type w:val="${type}"/>${following}</w:sectPr>`));
     expect(doc.blocks.filter((b: Any) => b.type === "pageBreak")).toEqual(breaks);
     expect(doc.unrepresented ?? []).toEqual(notes);
   });
 
-  it.each([`${PORTRAIT}<w:cols w:num="3"/>`, `${PORTRAIT}<w:pgNumType w:start="5"/>`, '<w:pgSz w:w="10000" w:h="14000"/>'])("reports what it drops: %s", (inner) => {
+  it.each([`${PORTRAIT}<w:cols w:num="0"/>`, `${PORTRAIT}<w:pgNumType w:start="5"/>`, '<w:pgSz w:w="10000" w:h="14000"/>'])("reports what it drops: %s", (inner) => {
     const doc: Any = Agent.read(docx(`${P}<w:sectPr>${inner}</w:sectPr>`));
     expect(doc.page).toBeUndefined();
     expect(doc.unrepresented).toEqual([{ where: "/page", kind: "layout-not-preserved", count: 1 }]);

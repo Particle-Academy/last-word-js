@@ -32,7 +32,9 @@ commands.
   [README](./README.md).
 - **Write:** `validate(doc)`, `validateAndRepair(doc)`, `toBytes(doc)`
   (universal, deterministic), `toBytes(doc, { template })`, `write(doc, path)`
-  (Node only).
+  (Node only). `templateParts` (`styles`, `headers`, `footers`, `page`) also
+  carries a letterhead's headers, footers and page; `templateFirstPageOnly: true`
+  keeps it on page one.
 - **Read:** `read(bytes)` / `fromBytes(bytes)` takes `.docx`, `.doc`, `.odt` and
   `.rtf`, decided from the bytes.
 - **Editor bridge:** `toMarkdown(doc)` / `fromMarkdown(md)` (GFM).
@@ -50,6 +52,103 @@ bar a professional document meets, the schema idioms that reach it, and the
 failures seen in real agent builds. It works with any agent loop. The file
 ships in the package.
 
+## Columns
+
+Newspaper columns are a page setting, so they go on the document's `page` or on
+a break's `page`; a `columnBreak` block moves on to the next column early:
+
+```json
+{"blocks": [
+  {"type": "heading", "level": 1, "runs": [{"text": "The Quarterly"}]},
+  {"type": "pageBreak", "page": {"start": "continuous", "columns": {"count": 3, "space": 12, "separator": true}}},
+  {"type": "paragraph", "runs": [{"text": "First story."}]},
+  {"type": "columnBreak"},
+  {"type": "paragraph", "runs": [{"text": "Second story."}]},
+  {"type": "pageBreak", "page": {"start": "continuous", "columns": {"count": 1}}},
+  {"type": "paragraph", "runs": [{"text": "Back to one column, on the same page."}]}
+]}
+```
+
+- **`columns`:** `count` 1 to 45 (required); `space`, points between columns, 0
+  or more, 36 by default; `separator: true` draws a line between them; `widths`,
+  one per column, for unequal columns (a main column and a sidebar), with
+  `spaces` (count - 1 gaps) instead of `space` when the gaps differ. `{"count": 1}`
+  goes back to one column. Nothing else.
+- **They must fit:** every column at least 18pt, and columns plus gaps no wider
+  than the text width of that page (page width less the side margins), measured
+  to the twip as written, with no slack: what validates is written unscaled and
+  reads back exactly. Columns a
+  later break inherits are checked against ITS page, so landscape widths carried
+  onto a portrait page are refused there.
+- **`start` on a break:** `"nextPage"` (the default) starts a new page;
+  `"continuous"` carries on down the same page, which is how a one-column heading
+  sits over three columns. A continuous break may change `columns` and nothing
+  else (a new size, margins or header needs a new page). Not on the document's
+  own `page`, and never inherited.
+- **`columnBreak`:** top level of the body only, in a stretch with two or more
+  columns. Not in a quote, a table cell, a header, a footer or a footnote.
+- **Errors carry a `code`:** `columns_invalid`, `columns_count_exceeded`,
+  `columns_space_invalid`, `columns_width_invalid`, `columns_too_wide`,
+  `section_start_invalid`, `section_continuous_invalid`, `column_break_nested`,
+  `column_break_outside_columns`. `validateAndRepair()` clamps, shrinks columns
+  that do not fit to the nearest that do, drops a column break it cannot keep, and
+  turns a continuous break that changes the page into a new page. It never drops
+  text.
+- **Reading:** `w:cols` reads back as `columns`, and a continuous section as a
+  break with `start: "continuous"`. A gap list whose gaps are all equal reads
+  back as `space`, and a 36pt gap is not written out. Malformed or oversized
+  columns degrade to the nearest the model holds and are counted in
+  `unrepresented` (`layout-not-preserved`). A column break inside a body
+  paragraph or heading of a section with columns splits it: the text before, a
+  `columnBreak`, the text after. Where the model cannot hold one (one column, a
+  list item, a table cell, a quote, code, a header, a footnote) it reads as a
+  newline, so no words fuse, and is counted the same way.
+- **Tables, charts and images** in a section with columns size against the
+  narrowest column.
+- **Only the .docx draws columns today.** last-word-ui draws one column and a new
+  page at a continuous break; the markdown bridge drops a `columnBreak`. PHP's
+  fine-print refuses a `columnBreak` block: remove those first.
+
+## Bookmarks, internal links, fields and a table of contents
+
+```json
+{"blocks": [
+  {"type": "paragraph", "runs": [{"text": "Contents", "bold": true}]},
+  {"type": "toc", "levels": 2},
+  {"type": "heading", "level": 1, "runs": [{"text": "Results", "bookmark": "results"}]},
+  {"type": "paragraph", "runs": [
+    {"text": "See "}, {"text": "Results", "link": "#results"},
+    {"text": ", page "}, {"text": "1", "field": "{page}"}, {"text": " of "}, {"text": "1", "field": "{pages}"}
+  ]}
+]}
+```
+
+- **`bookmark`** (on a run) names the place it marks; a run with `text: ""` is
+  a point. A letter, then letters, digits or `_`, at most 40 characters; unique
+  ignoring case; at most 10,000; body text only (not a header, footer or
+  footnote, not a footnote mark). `LastWordCode_` is reserved.
+- **`link: "#name"`** jumps to that bookmark, from the body, a footnote or a
+  header or footer. A link to a bookmark that does not exist is refused with
+  `code: "bookmark_unknown"`; `validateAndRepair()` drops the link, keeps the text.
+- **`field`** (on a run) is ONE token from the header/footer list: `{page}`,
+  `{pages}`, `{section}`, `{sectionpages}`, `{author}`, `{title}`,
+  `{filename}`, `{date}`, `{time}`, `{date:FORMAT}`, `{time:FORMAT}`. `text` is
+  the value shown until Word updates it. Nothing else is accepted, and the
+  instruction is always built from the token. Braces in plain body text stay
+  literal. In a header or footer, write the token in the text instead.
+- **`toc`** is a table of contents: `levels` 1-6 (3 by default), top level of
+  the body only, at most 10. Word fills in page numbers when the file opens
+  (it asks to update fields); until then, and in LibreOffice, the entries show
+  without numbers. Put a "Contents" paragraph above it yourself.
+- **Reading:** a Word bookmark around one run is that run's `bookmark`, any
+  other a point where it starts; hidden ones (`_Toc`, `_GoBack`) are not read.
+  A link to a bookmark that was not read loses its `link` and is counted in
+  `unrepresented` as kind `link`; the .odt, .rtf and .doc readers read no
+  bookmarks yet. A body PAGE / NUMPAGES / DATE ... field reads as a `field`
+  run; any other field as its text. A TOC field reads as a `toc` block.
+- The agent guide does not teach these yet (it is shared byte for byte with PHP
+  and Python).
+
 ## Traps
 
 - **`write()` is Node only.** In the browser use `toBytes()`.
@@ -58,8 +157,6 @@ ships in the package.
   `toMarkdown`.
 - **Images are data URLs (PNG/JPEG).** Without `widthPx` / `heightPx` the size
   is sniffed and capped at 6.5in wide.
-- **`templateFirstPageOnly` does nothing here.** It is a PHP option and is not
-  in `WriteOptions`.
 - **There is no `layout()`** (page count); that is PHP only for now.
 - **Archive limits:** oversize, unsafe or unsupported archives throw the
   exported `ArchiveRefused` with a constant `reason`.
