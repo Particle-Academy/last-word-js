@@ -10,13 +10,19 @@
  */
 
 import { base64Encode } from "../helpers/image-size";
-import type { Block, Doc, ListItem, Run, UnrepresentedNote } from "../schema/types";
+import type { Block, Doc, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
 import { foldCase } from "../schema/run-walk";
-import { NS_W, branch } from "./shape-reader";
+import { NS_W, branch, readVml, readWsp, type ReadShape } from "./shape-reader";
+import { DocxComments } from "./docx-comments";
+import { MOVE_RANGES, RevisionState, countInto, markDeleted, mayHoldRevisions, revisionElements, unkeptElements } from "./tracked-changes";
+import { TrackedChangesRefused } from "../exceptions";
+import { Revisions } from "../schema/revisions";
+import { Shapes } from "../schema/shapes";
+import { innerTwips } from "../writer/shape-xml";
 import { Schema } from "../schema/schema";
 import { columnCount, columnTextTwips, fitColumns } from "../schema/columns";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
@@ -127,6 +133,8 @@ interface Paragraph {
   /** Header/footer only: pictures met before any of the paragraph's text. */
   leading: Block[];
   pageBreak: boolean;
+  /** Its own tracked change. In a default read, only that its mark is deleted, until it is joined to the next. */
+  revision: Revision | null;
 }
 
 /** What one paragraph's runs carry from one w:r to the next. */
@@ -155,6 +163,7 @@ interface FlatListItem {
   numId: string;
   ilvl: number;
   runs: Run[];
+  revision: ListItem["revision"] | null;
 }
 
 interface WalkCtx {
@@ -173,7 +182,19 @@ interface SectionPlan {
   notes: UnrepresentedNote[];
 }
 
+/** A deleted paragraph mark in a read that accepts it: carried until the paragraph joins the next. */
+const ACCEPTED_MARK: Revision = { delete: { id: "accepted", author: Revisions.UNKNOWN_AUTHOR } };
+
 export class DocxReader {
+  /** The tracked changes a preserving read is inside, and what it could not keep. */
+  private revisions = new RevisionState();
+
+  /** Whether a paragraph was read whose deleted mark the default read must still accept. */
+  private marksGone = false;
+
+  /** `refuseTrackedChanges` throws on a file that holds any; `preserveTrackedChanges` keeps them in the model. */
+  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean } = {}) {}
+
   private parts: Record<string, Uint8Array> = {};
   private rels: Record<string, RelInfo> = {};
   private numOrdered: Record<string, boolean> = {};
@@ -189,12 +210,16 @@ export class DocxReader {
    * continuation notices are not footnotes).
    */
   private footnoteNodes = new Map<string, XmlNode>();
+  private footnotesRoot: XmlNode | null = null;
 
   /** The footnotes part's OWN relationships, which resolve its links and images. */
   private footnoteRels: Record<string, RelInfo> = {};
 
   /** A footnote's blocks once read, by id: a footnote referenced twice is read once. */
   private footnoteCache = new Map<string, Block[]>();
+
+  /** The document's review comments, or null without a comments part. */
+  private comments: DocxComments | null = null;
 
   /** True while a footnote's blocks are read: a reference inside one is ignored. */
   private inFootnote = false;
@@ -214,6 +239,15 @@ export class DocxReader {
 
   /** How deep the `mc:AlternateContent` being read is nested, in paragraphs and runs. */
   private mcDepth = 0;
+
+  /** True while a text box's blocks are read: no bookmark, footnote or shape is kept in one. */
+  private inTextBox = false;
+
+  /** What the text box being read could not hold: it follows the box. */
+  private boxSpill: Block[] = [];
+
+  /** Shapes read into the model so far: past `Shapes.MAX_SHAPES` a shape is read as its text. */
+  private shapeCount = 0;
 
   /** Where a shape report goes: `/blocks`, or the header or footer being read. */
   private shapeWhere = "/blocks";
@@ -240,16 +274,23 @@ export class DocxReader {
     const kind = sourceKind(source);
     this.parts = Object.create(null) as Record<string, Uint8Array>;
     for (const name of source.names()) this.parts[name] = source.read(name)!;
+    const tracked = this.countTrackedChanges();
+    const isTracked = Object.values(tracked).some((n) => n > 0);
+    if (isTracked && this.options.refuseTrackedChanges === true) throw new TrackedChangesRefused(tracked);
+    this.revisions = new RevisionState();
+    this.marksGone = false;
     this.rels = this.loadRels("word/_rels/document.xml.rels");
     this.inFootnote = false;
     this.footnoteCache = new Map();
     this.loadFootnotes();
+    this.comments = this.loadComments();
     this.evenAndOddHeaders = this.readEvenAndOdd();
     this.numOrdered = this.loadNumbering();
 
     const docXml = this.partText("word/document.xml");
     const root = docXml ? parseXml(docXml) : null;
     const body = el(root, "body");
+    if (body) this.comments?.index(body); // every range, before any block is read
 
     // Top-level `page` is the first section, and every later one a break holding what
     // differs from the page before it. Read before any block, so a chart that spans
@@ -263,6 +304,9 @@ export class DocxReader {
     this.bandMediaBytes = 0;
     this.bandCache = new Map();
     this.mcDepth = 0;
+    this.inTextBox = false;
+    this.boxSpill = [];
+    this.shapeCount = 0;
     const { sections, nested } = body ? this.sectionsOf(body) : { sections: [undefined], nested: 0 };
     this.sectionPlan = [];
     this.sectionCursor = 0;
@@ -290,11 +334,56 @@ export class DocxReader {
     // Never document text: locations and counts only, like the exchange report.
     const dropped = nested + droppedByFirstSection(sections[0]);
     if (dropped > 0) this.unrepresented.push({ where: "/page", kind: "layout-not-preserved", count: dropped });
+    if (this.marksGone) doc.blocks = Revisions.accepted(doc.blocks);
+    if (isTracked && this.options.preserveTrackedChanges === true) this.keepRevisions(doc, root!);
+    if (isTracked) doc.trackedChanges = { present: true, ...tracked };
+    const review = this.comments?.finish();
+    if (review !== undefined) {
+      if (review.comments.length > 0) doc.comments = review.comments;
+      this.unrepresented.push(...review.unrepresented);
+    }
     if (this.unrepresented.length > 0) doc.unrepresented = this.unrepresented;
     // A .dotx reads exactly like its .docx twin, and says so.
     if (kind === TEMPLATE) (doc as Any).sourceKind = TEMPLATE;
 
     return doc;
+  }
+
+  /** Every revision in the package's Word parts, by kind. */
+  private countTrackedChanges(): TrackedChangeCounts {
+    const counts: TrackedChangeCounts = { insertions: 0, deletions: 0, moves: 0, formatChanges: 0 };
+    for (const name of Object.keys(this.parts)) {
+      if (!/^word\/[^/]+[.]xml$/.test(name)) continue;
+      const root = this.revisedPart(name);
+      if (root !== null) countInto(counts, root);
+    }
+    return counts;
+  }
+
+  /** A part's root when it may hold revisions, else null. */
+  private revisedPart(name: string): XmlNode | null {
+    const xml = this.partText(name);
+    return xml !== null && mayHoldRevisions(xml) ? parseXml(xml) : null;
+  }
+
+  /** What was read, brought inside the model's rules, and what had no slot in it counted: those are accepted. */
+  private keepRevisions(doc: Doc, root: XmlNode): void {
+    const kept = Revisions.fromRead({ blocks: doc.blocks });
+    doc.blocks = kept.doc.blocks;
+    const unkept = kept.unkept + this.revisions.unkept + unkeptElements(root) + (this.footnotesRoot !== null ? unkeptElements(this.footnotesRoot) : 0);
+    if (unkept > 0) this.unrepresented.push({ where: "/blocks", kind: "tracked-change", count: unkept });
+    let inBands = 0;
+    for (const name of Object.keys(this.parts)) {
+      const band = /^word\/(?:header|footer)\d*\.xml$/.test(name) ? this.revisedPart(name) : null;
+      if (band !== null) inBands += revisionElements(band);
+    }
+    // A header or footer is read as the default read reads it: accepted.
+    if (inBands > 0) this.unrepresented.push({ where: "/page", kind: "tracked-change", count: inBands });
+  }
+
+  /** Whether revisions are read into the model here: asked for, and not in a header, a footer or a text box. */
+  private get preserving(): boolean {
+    return this.options.preserveTrackedChanges === true && !this.inBand && !this.inTextBox;
   }
 
   /**
@@ -691,16 +780,11 @@ export class DocxReader {
   private loadFootnotes(): void {
     this.footnoteNodes = new Map();
     this.footnoteRels = {};
-    const relsXml = this.partText("word/_rels/document.xml.rels");
-    const target = relsXml !== null ? relTargetOfType(relsXml, "footnotes") : null;
-    if (target === null) return;
-    const name = target.startsWith("/")
-      ? target.replace(/^\/+/, "")
-      : "word/" + target.split("\\").join("/").replace(/^\/+/, "");
-    const xml = this.partText(name);
-    if (xml === null) return;
-    const root = parseXml(xml);
-    if (!root) return;
+    this.footnotesRoot = null;
+    const part = this.relatedPart("footnotes");
+    if (part === null) return;
+    const { name, root } = part;
+    this.footnotesRoot = root;
     for (const node of root.children) {
       const type = at(node, "type");
       if (node.name === "footnote" && (type === undefined || type === "normal")) {
@@ -712,6 +796,31 @@ export class DocxReader {
     const relsName = `word/_rels/${name.split("/").pop()}.rels`;
     const partRels = this.partText(relsName);
     this.footnoteRels = partRels !== null ? this.loadRels(relsName) : {};
+  }
+
+  /** The document's comments part and what extends it, or null without one. Read as the footnotes part is. */
+  private loadComments(): DocxComments | null {
+    const part = this.relatedPart("comments");
+    return part === null ? null : new DocxComments(part.root, this.relatedPart("commentsExtended")?.root ?? null);
+  }
+
+  /** The part the document's relationship of this type names, parsed, or null. */
+  private relatedPart(type: string): { name: string; root: XmlNode } | null {
+    const relsXml = this.partText("word/_rels/document.xml.rels");
+    const target = relsXml !== null ? relTargetOfType(relsXml, type) : null;
+    if (target === null) return null;
+    const name = target.startsWith("/")
+      ? target.replace(/^\/+/, "")
+      : "word/" + target.split("\\").join("/").replace(/^\/+/, "");
+    const xml = this.partText(name);
+    const root = xml === null ? null : parseXml(xml);
+    return root ? { name, root } : null;
+  }
+
+  /** The comments a run read from this w:r carries: body text only. */
+  private commentsOf(r: XmlNode): Pick<Run, "comments"> {
+    const ids = this.inBand || this.inFootnote || this.inTextBox ? null : (this.comments?.idsFor(r) ?? null);
+    return ids === null ? {} : { comments: ids };
   }
 
   /**
@@ -727,16 +836,19 @@ export class DocxReader {
     if (!this.footnoteCache.has(id)) {
       const rels = this.rels;
       this.rels = this.footnoteRels;
+      const inTextBox = this.inTextBox;
+      this.inTextBox = false;
       this.inFootnote = true;
       try {
         // Without the content-free paragraphs, as PHP reads every container:
         // the writer puts the mark in a paragraph of its own before a note that
         // opens with a table, and closes one that ends with a table with an
         // empty one, and neither is the author's.
-        this.footnoteCache.set(id, this.parseBlocks(node, {}).filter((block) => !isEmptyParagraph(block)));
+        this.footnoteCache.set(id, this.revisions.aside(true, () => this.parseBlocks(node, {})).filter((block) => !isEmptyParagraph(block)));
       } finally {
         this.rels = rels;
         this.inFootnote = false;
+        this.inTextBox = inTextBox;
       }
     }
     const blocks = this.footnoteCache.get(id)!;
@@ -846,6 +958,10 @@ export class DocxReader {
           continue;
         }
       }
+      if (MOVE_RANGES.includes(node.name)) {
+        this.revisions.moveRange(node); // a range marker between paragraphs
+        continue;
+      }
       if (node.name === "tbl") {
         flushAll();
         // Drop the pad the writer puts BETWEEN adjacent tables — the one that stops Word
@@ -888,7 +1004,9 @@ export class DocxReader {
       if (p.numPr !== null) {
         flushCode();
         flushQuote();
-        listBuf.push({ ...p.numPr, runs: p.runs });
+        const { format, ...mark } = p.revision ?? {};
+        if (format !== undefined) this.revisions.unkept++; // a list item has no paragraph formatting to change
+        listBuf.push({ ...p.numPr, runs: p.runs, revision: Object.keys(mark).length > 0 ? mark : null });
         continue;
       }
       // Code: the SDT-less tolerance path — a bare style, or PHP last-word ≤0.1.x output,
@@ -900,7 +1018,7 @@ export class DocxReader {
           codeBuf = [];
           codeLang = p.codeLanguage;
         }
-        codeBuf.push(plainText(p.runs));
+        codeBuf.push(plainText(this.plainRuns(p)));
         continue;
       }
       if (isQuote) {
@@ -913,9 +1031,12 @@ export class DocxReader {
       if (split) {
         // The paragraph between breaks, each break a block; its pictures and any page break
         // follow, as for a paragraph that does not split.
+        // The paragraph's mark ends the last piece, so its revision goes there.
+        const last = p.segments!.length - 1;
         p.segments!.forEach((runs, k) => {
           if (k > 0) blocks.push({ type: "columnBreak" } as Block);
-          if (runs.length > 0) blocks.push(...this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false }));
+          if (runs.length > 0) blocks.push(...this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false, revision: k === last ? p.revision : null }));
+          else if (k === last) this.revisions.unkept += revisionCount(p);
         });
         blocks.push(...p.images);
         if (p.pageBreak) blocks.push({ type: "pageBreak" });
@@ -934,15 +1055,21 @@ export class DocxReader {
   private paragraphBlocks(p: Paragraph): Block[] {
     const text = plainText(p.runs);
     const bare = text === "" && p.images.length === 0;
+    // A paragraph with nothing to show carries no revision: its mark's insertion is accepted.
+    const kept = p.revision !== null && (text !== "" || (p.runs.length > 0 && p.images.length === 0));
+    if (!kept) this.revisions.unkept += revisionCount(p);
+    const revision = kept ? { revision: p.revision } : {};
     if (bare && p.pageBreak) return [{ type: "pageBreak" }];
     const blocks: Block[] = [];
     if (p.level !== null && (text !== "" || p.runs.length === 0)) {
-      blocks.push({ type: "heading", level: p.level, runs: p.runs, ...p.props } as Block);
+      blocks.push({ type: "heading", level: p.level, runs: p.runs, ...p.props, ...revision } as Block);
     } else if (bare && p.bottomBorder && p.runs.length === 0) {
       return [{ type: "hr" }];
+    } else if (bare && p.runs.length === 0 && p.revision?.delete !== undefined) {
+      return []; // an empty paragraph whose mark is deleted is gone
     } else if (text !== "" || (p.images.length === 0 && (p.runs.length > 0 || !(p.drawn || this.inBand)))) {
       // In a header or footer an empty paragraph is the container's own, as in PHP.
-      blocks.push({ type: "paragraph", runs: p.runs, ...p.props } as Block);
+      blocks.push({ type: "paragraph", runs: p.runs, ...p.props, ...revision } as Block);
     }
     blocks.push(...p.images);
     if (p.pageBreak) blocks.push({ type: "pageBreak" });
@@ -987,6 +1114,12 @@ export class DocxReader {
           else out.push(node);
           break;
         }
+        case "moveFromRangeStart":
+        case "moveFromRangeEnd":
+        case "moveToRangeStart":
+        case "moveToRangeEnd":
+          if (this.preserving) out.push(node); // a move range may open in one paragraph and close between two others
+          break;
         case "tcPr":
         case "sectPr":
         case "sdtPr":
@@ -1011,8 +1144,21 @@ export class DocxReader {
     if (tag === SDT_TAG_QUOTE) return [{ type: "quote", blocks: this.parseBlocks(content, { insideQuote: true }) }];
     const block: Any = { type: "code" };
     if (tag.length > SDT_TAG_CODE.length + 1) block.language = tag.slice(SDT_TAG_CODE.length + 1);
-    block.text = els(content, "p").map((p) => plainText(this.parseParagraph(p).runs)).join("\n");
+    block.text = els(content, "p").map((p) => plainText(this.plainRuns(this.parseParagraph(p)))).join("\n");
     return [block as Block];
+  }
+
+  /** A paragraph's runs for a place the model holds as plain text: every revision accepted there. */
+  private plainRuns(p: Paragraph): Run[] {
+    return this.preserving ? this.revisions.flatten(p.runs, p.revision) : p.runs;
+  }
+
+  /** A paragraph's own revision; in a read that accepts them, only that its mark is deleted. */
+  private paragraphRevision(pPr: XmlNode | undefined): Revision | null {
+    if (this.preserving) return this.revisions.ofParagraph(pPr, paragraphPropsFrom);
+    if (this.options.preserveTrackedChanges === true || this.inBand || this.inTextBox || !markDeleted(pPr)) return null;
+    this.marksGone = true;
+    return ACCEPTED_MARK;
   }
 
   // ── Reports ──────────────────────────────────────────────────────────────
@@ -1050,6 +1196,51 @@ export class DocxReader {
     return [...texts.values()].filter((text) => text !== "").map((text) => ({ type: "paragraph", runs: [{ text }] }) as Block);
   }
 
+  /**
+   * A shape the reader met, as the blocks it becomes where it is: the shape, then whatever its
+   * box could not hold. Where the model holds no shape -- inside another text box, in a
+   * footnote, past the cap -- it is its text alone, and reported. Mirrors PHP `readShape()`.
+   */
+  private readShape({ shape, content, notes }: ReadShape): Block[] {
+    const holds = !this.inTextBox && !this.inFootnote && this.shapeCount < Shapes.MAX_SHAPES;
+    const blocks = content !== null ? this.readTextBox(content, shape) : [];
+    if (!holds) {
+      this.note(this.shapeWhere, "shape");
+      return blocks; // the outer box takes anything it spilled
+    }
+    this.shapeCount++;
+    for (const kind of new Set(notes)) this.note(this.shapeWhere, kind);
+    const spill = this.boxSpill;
+    this.boxSpill = [];
+    if (content === null) return [shape, ...spill];
+    if (Shapes.isLine(shape)) {
+      delete shape.geometry; // a line holds no text: a box that does
+      this.note(this.shapeWhere, "format-approximated");
+    }
+    const [kept, over] = Shapes.fit(blocks);
+    if (over.length > 0) this.note(this.shapeWhere, "layout-not-preserved");
+    shape.blocks = kept;
+    return [shape, ...over, ...spill];
+  }
+
+  /**
+   * A text box's `w:txbxContent` as blocks, its tables against the box's inner width, with no
+   * bookmark or footnote kept in it. A shape inside it is read as its text.
+   */
+  private readTextBox(content: XmlNode, shape: Any): Block[] {
+    const [inside, width] = [this.inTextBox, this.contentWidth];
+    // Accepted: a text box carries none.
+    if (this.options.preserveTrackedChanges === true && !inside) this.revisions.unkept += revisionElements(content);
+    this.inTextBox = true;
+    this.contentWidth = innerTwips(shape);
+    try {
+      // Without the empty paragraphs, as a footnote is read: the writer closes a box with one.
+      return Shapes.flatten(this.revisions.aside(false, () => this.parseBlocks(content, {}))).filter((block) => !isEmptyParagraph(block));
+    } finally {
+      [this.inTextBox, this.contentWidth] = [inside, width];
+    }
+  }
+
   // ── Paragraphs ───────────────────────────────────────────────────────────
 
   private parseParagraph(p: XmlNode): Paragraph {
@@ -1066,6 +1257,7 @@ export class DocxReader {
     if (fieldsOff) this.note("/blocks", "structure-not-recovered");
     const state: ParagraphState = { pageBreak: false, drawn: false, images: [], leading: [], seenText: false, field: null, fields: [], fieldsOff, fieldOverflow: 0, afterMark: false };
     const segments: Run[][] = [[]];
+    const revision = this.paragraphRevision(pPr); // before its runs: the order ids are read in
     const read = this.parseInline(p, undefined, state);
     // A field still capturing at the paragraph's end: its text, as text.
     for (const open of state.fields) if (open.token !== null && open.text !== "") read.push({ text: open.text });
@@ -1090,6 +1282,7 @@ export class DocxReader {
       drawn: state.drawn,
       leading: state.leading,
       pageBreak: state.pageBreak,
+      revision,
     };
   }
 
@@ -1151,8 +1344,20 @@ export class DocxReader {
           }
           break;
         }
+        case "ins":
+        case "moveTo":
         case "del":
-        case "moveFrom": // accepted: a deletion's text is dropped, a move's source too
+        case "moveFrom":
+          if (this.preserving) runs.push(...this.revisions.within(child, () => this.parseInline(child, link, state)));
+          // Accepted: a deletion's text is dropped, a move's source too (its text is at its destination).
+          else if (child.name === "ins" || child.name === "moveTo") runs.push(...this.parseInline(child, link, state));
+          break;
+        case "moveFromRangeStart":
+        case "moveFromRangeEnd":
+        case "moveToRangeStart":
+        case "moveToRangeEnd":
+          if (this.preserving) this.revisions.moveRange(child);
+          break;
         case "pPr":
         case "sdtPr":
         case "proofErr":
@@ -1177,7 +1382,7 @@ export class DocxReader {
    * nothing, so it cannot cut a user bookmark's range.
    */
   private bookmarkMark(node: XmlNode): Piece[] {
-    if (this.inBand || this.inFootnote) return [];
+    if (this.inBand || this.inFootnote || this.inTextBox) return [];
     const id = at(node, "id") ?? "";
     if (node.name === "bookmarkEnd") return this.bookmarkIds.has(id) ? [{ text: "", [BOOKMARK]: { id, name: null } }] : [];
     const name = at(node, "name") ?? "";
@@ -1211,11 +1416,17 @@ export class DocxReader {
    */
   private parseRun(r: XmlNode, link: string | undefined, state: ParagraphState): Piece[] {
     const out: Piece[] = [];
+    const deleted = this.preserving && this.revisions.deleted;
+    if (this.preserving) this.revisions.startRun(el(r, "rPr"), runPropsFrom);
+    const carried = (withFormat = true): Pick<Run, "comments" | "revision"> => ({
+      ...this.commentsOf(r),
+      ...(this.preserving ? this.revisions.current(withFormat) : {}),
+    });
     let text = "";
     const flush = (): void => {
       if (text === "") return;
       state.seenText = true;
-      out.push(this.runWith(text, r, link));
+      out.push({ ...this.runWith(text, r, link), ...carried() });
       text = "";
     };
     for (const child of this.runChildren(r, state)) {
@@ -1227,11 +1438,13 @@ export class DocxReader {
         const done = state.fieldsOff ? null : bodyField(child, state);
         if (done === null) continue;
         flush();
-        if (done.token !== null) out.push({ ...this.runWith(done.text, done.from ?? r, link), field: done.token });
+        if (done.token !== null) out.push({ ...this.runWith(done.text, done.from ?? r, link), ...carried(), field: done.token });
         continue;
       }
       switch (child.name) {
+        case "delText":
         case "t": {
+          if (child.name === "delText" && !deleted) break; // outside a deletion, not text
           if (state.field !== null) break; // a header field's cached result, or its instruction's own text
           const open = capturing(state);
           if (open === false) break; // an instruction's own text, not the document's
@@ -1256,18 +1469,32 @@ export class DocxReader {
           break;
         case "footnoteReference": {
           const note = this.footnoteRun(at(child, "id") ?? "");
-          if (note !== null) {
+          if (note !== null && this.inTextBox) {
+            // A text box holds no footnote: its text goes after the box.
+            this.boxSpill.push(...note.footnote!.blocks);
+            this.note(this.shapeWhere, "nested-block");
+          } else if (note !== null) {
             flush();
-            out.push(note);
+            out.push({ ...note, ...carried(false) });
           }
           break;
         }
+        case "commentReference": {
+          // A point comment: one whose range kept no text, or had none.
+          const ids = this.inTextBox ? null : (this.comments?.pointAt(child) ?? null);
+          if (ids === null) break;
+          flush();
+          out.push({ text: "", comments: ids });
+          break;
+        }
         case "br":
-          if (at(child, "type") === "page") state.pageBreak = true;
+          if (deleted && ["page", "column"].includes(at(child, "type") ?? "")) this.revisions.unkept++; // a deleted break: not made live
+          else if (at(child, "type") === "page" && this.inTextBox) this.note(this.shapeWhere, "layout-not-preserved"); // no pages in it to break
+          else if (at(child, "type") === "page") state.pageBreak = true;
           else if (at(child, "type") === "column") {
             // A run of its own, so the words either side never fuse.
             flush();
-            out.push({ ...this.runWith("\n", r, link), [COLUMN_BREAK]: true });
+            out.push({ ...this.runWith("\n", r, link), ...carried(), [COLUMN_BREAK]: true });
           } else text += "\n";
           break;
         case "cr":
@@ -1277,11 +1504,28 @@ export class DocxReader {
           if (state.afterMark) state.afterMark = false; // a tab after the mark is the mark's too
           else text += "\t";
           break;
+        case "pict": {
+          const vml = this.inBand ? null : readVml(child);
+          if (vml !== null && deleted) this.revisions.unkept++;
+          else if (vml !== null) state.images.push(...this.readShape(vml));
+          break;
+        }
         case "drawing": {
           state.drawn = true;
+          if (deleted) {
+            this.revisions.unkept++; // a deleted picture: not made live
+            break;
+          }
+          const wsp = this.inBand ? null : readWsp(child);
+          if (wsp !== null) {
+            state.images.push(...this.readShape(wsp));
+            break;
+          }
           // A picture before a header's text -- a logo beside an address -- goes first.
           const first = this.inBand && !state.seenText && text === "";
-          (first ? state.leading : state.images).push(...this.parseDrawing(child));
+          const read = this.parseDrawing(child);
+          if (this.inTextBox && read[0]?.type === "chart") this.note(this.shapeWhere, "chart"); // a text box holds no chart
+          else (first ? state.leading : state.images).push(...read);
           break;
         }
         default:
@@ -1294,48 +1538,7 @@ export class DocxReader {
 
   /** A model run from text and its w:r's run properties. */
   private runWith(text: string, r: XmlNode, link: string | undefined): Run {
-    const rPr = el(r, "rPr");
-    const run: Run = { text };
-    if (onFlag(el(rPr, "b"))) run.bold = true;
-    if (onFlag(el(rPr, "i"))) run.italic = true;
-    if (onFlag(el(rPr, "strike"))) run.strike = true;
-
-    const u = el(rPr, "u");
-    if (u && (at(u, "val") ?? "single") !== "none") run.underline = true;
-
-    if (onFlag(el(rPr, "smallCaps"))) run.smallCaps = true;
-
-    const rStyle = at(el(rPr, "rStyle"), "val") ?? "";
-    const ascii = at(el(rPr, "rFonts"), "ascii");
-    const asciiFont = (ascii ?? "").toLowerCase();
-    if (/^InlineCode$/i.test(rStyle) || MONO_FONTS.includes(asciiFont)) run.code = true;
-    // A `code` run's Consolas came FROM `code`, so surfacing it as `font` too
-    // would hand back a bigger model than went in — and the next write would
-    // then differ from the one just read.
-    else if (ascii !== undefined && ascii !== "") run.font = ascii;
-
-    const sz = numAttr(el(rPr, "sz"), "val");
-    if (sz !== null) run.size = sz / 2;
-
-    // Tracking of zero is the writer's "absent", so a zero here would be a
-    // property nobody asked for.
-    const tracking = numAttr(el(rPr, "spacing"), "val");
-    if (tracking !== null && tracking !== 0) run.letterSpacing = tracking / 20;
-
-    if (link) run.link = link;
-
-    const color = at(el(rPr, "color"), "val");
-    if (color && color !== "auto") run.color = `#${color.toUpperCase()}`;
-
-    const shdFill = at(el(rPr, "shd"), "fill");
-    if (shdFill && shdFill !== "auto") {
-      run.highlight = `#${shdFill.toUpperCase()}`;
-    } else {
-      const named = at(el(rPr, "highlight"), "val");
-      if (named && named !== "none" && HIGHLIGHT_NAMES[named]) run.highlight = HIGHLIGHT_NAMES[named];
-    }
-
-    return run;
+    return { text, ...runPropsFrom(el(r, "rPr")), ...(link ? { link } : {}) };
   }
 
   // ── Lists ────────────────────────────────────────────────────────────────
@@ -1978,6 +2181,49 @@ function contentWidthOf(sectPr: XmlNode | undefined): number {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
+/** A w:rPr as the model's run keys. */
+function runPropsFrom(rPr: XmlNode | undefined): Record<string, unknown> {
+  const run: Partial<Run> = {};
+  if (onFlag(el(rPr, "b"))) run.bold = true;
+  if (onFlag(el(rPr, "i"))) run.italic = true;
+  if (onFlag(el(rPr, "strike"))) run.strike = true;
+
+  const u = el(rPr, "u");
+  if (u && (at(u, "val") ?? "single") !== "none") run.underline = true;
+
+  if (onFlag(el(rPr, "smallCaps"))) run.smallCaps = true;
+
+  const rStyle = at(el(rPr, "rStyle"), "val") ?? "";
+  const ascii = at(el(rPr, "rFonts"), "ascii");
+  const asciiFont = (ascii ?? "").toLowerCase();
+  if (/^InlineCode$/i.test(rStyle) || MONO_FONTS.includes(asciiFont)) run.code = true;
+  // A `code` run's Consolas came FROM `code`, so surfacing it as `font` too
+  // would hand back a bigger model than went in — and the next write would
+  // then differ from the one just read.
+  else if (ascii !== undefined && ascii !== "") run.font = ascii;
+
+  const sz = numAttr(el(rPr, "sz"), "val");
+  if (sz !== null) run.size = sz / 2;
+
+  // Tracking of zero is the writer's "absent", so a zero here would be a
+  // property nobody asked for.
+  const tracking = numAttr(el(rPr, "spacing"), "val");
+  if (tracking !== null && tracking !== 0) run.letterSpacing = tracking / 20;
+
+  const color = at(el(rPr, "color"), "val");
+  if (color && color !== "auto") run.color = `#${color.toUpperCase()}`;
+
+  const shdFill = at(el(rPr, "shd"), "fill");
+  if (shdFill && shdFill !== "auto") {
+    run.highlight = `#${shdFill.toUpperCase()}`;
+  } else {
+    const named = at(el(rPr, "highlight"), "val");
+    if (named && named !== "none" && HIGHLIGHT_NAMES[named]) run.highlight = HIGHLIGHT_NAMES[named];
+  }
+
+  return run;
+}
+
 /**
  * Paragraph properties back into the model — the same set `paragraph`,
  * `heading` and a list item all accept.
@@ -2150,10 +2396,19 @@ function findFirst(node: XmlNode | undefined, name: string): XmlNode | undefined
   return undefined;
 }
 
+/** How many revisions a paragraph's own holds. */
+function revisionCount(p: Paragraph): number {
+  return Object.keys(p.revision ?? {}).length;
+}
+
 /** Merge adjacent runs whose properties are identical (writer normalization). */
 export function mergeRuns(runs: Run[]): Run[] {
   const out: Run[] = [];
   for (const run of runs) {
+    if (run.text === "" && run.comments !== undefined && !isNoteRun(run)) {
+      out.push({ ...run }); // a point comment: no text, still there
+      continue;
+    }
     // A footnote's or a field's run is never merged: two in a row are two. A bookmark or a
     // field with no text is still there.
     const alone = isNoteRun(run) || run.field !== undefined;
@@ -2196,7 +2451,7 @@ function sameProps(a: Run, b: Run): boolean {
     "bold", "italic", "underline", "strike", "code", "link", "color", "highlight",
     "smallCaps", "size", "font", "letterSpacing", "bookmark",
   ] as const;
-  return keys.every((k) => (a[k] ?? undefined) === (b[k] ?? undefined));
+  return keys.every((k) => (a[k] ?? undefined) === (b[k] ?? undefined)) && JSON.stringify([a.comments, a.revision]) === JSON.stringify([b.comments, b.revision]);
 }
 
 /** Build a nested ListItem tree from flat (ilvl-tagged) paragraphs. */
@@ -2205,7 +2460,7 @@ function buildTree(flat: FlatListItem[]): ListItem[] {
   const lastAtDepth: (ListItem | undefined)[] = [];
 
   for (const entry of flat) {
-    const item: ListItem = { runs: entry.runs };
+    const item: ListItem = { runs: entry.runs, ...(entry.revision ? { revision: entry.revision } : {}) };
     let depth = Math.max(0, entry.ilvl);
 
     // Clamp orphan depths to the nearest existing parent.

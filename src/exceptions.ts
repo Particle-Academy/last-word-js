@@ -104,6 +104,34 @@ export class TemplateException extends Error {
 }
 
 /**
+ * A .docx read with `refuseTrackedChanges` holds revision markup. Reading would accept it, and
+ * writing the result back would erase the pending changes. Branch on `reason` (always
+ * `tracked_changes_present`) and the counts; the message never holds document text. Mirrors
+ * PHP `TrackedChangesRefused`.
+ */
+export class TrackedChangesRefused extends Error {
+  readonly reason = "tracked_changes_present";
+  readonly insertions: number;
+  readonly deletions: number;
+  readonly moves: number;
+  readonly formatChanges: number;
+
+  constructor(counts: { insertions: number; deletions: number; moves: number; formatChanges: number }) {
+    const say = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`;
+    super(
+      `Document has tracked changes (${say(counts.insertions, "insertion")}, ${say(counts.deletions, "deletion")}, ${say(counts.moves, "move")}, ${say(counts.formatChanges, "formatting change")}); ` +
+        "refused because refuseTrackedChanges is set. Reading would accept them and writing the result back would erase them.",
+    );
+    this.name = "TrackedChangesRefused";
+    this.insertions = counts.insertions;
+    this.deletions = counts.deletions;
+    this.moves = counts.moves;
+    this.formatChanges = counts.formatChanges;
+    Object.setPrototypeOf(this, TrackedChangesRefused.prototype);
+  }
+}
+
+/**
  * A named image the HOST registered (the `images` / `imageLimits` write options,
  * CC-fancy-0039) was refused. Branch on `reason`, a stable code; the message is
  * for people. Mirrors PHP `ImageRefused`, with the same codes in the same order

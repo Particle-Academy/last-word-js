@@ -3,7 +3,10 @@ import { Schema, type Stretch } from "./schema";
 import type { ValidationError } from "./types";
 import { columnCount, columnsFit, isFiniteNumber, textTwips, textWidth } from "./columns";
 import { SUPPORTED_CHART_TYPES, pointValue } from "../helpers/chart";
-import { allRuns, foldCase } from "./run-walk";
+import { allRuns, foldCase, type RunWhere } from "./run-walk";
+import { Comments } from "./comments";
+import { Revisions } from "./revisions";
+import { Shapes } from "./shapes";
 import { IMAGE_PREFIX, NamedImages } from "../writer/named-images";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -254,11 +257,11 @@ export function needsNewPage(key: string): boolean {
 /** Liberal schema validator. Mirrors PHP `Schema\Validator`. */
 export class Validator {
   /**
-   * Where the blocks being validated live: the body, or a footnote. A footnote
-   * run is refused inside a footnote -- Word has none inside another -- and in
-   * a header or footer (see the band check in `validate()`).
+   * Where the blocks being validated live. A footnote run is refused inside a
+   * footnote -- Word has none inside another -- in a header or footer (see the band
+   * check in `validate()`), and in a text box (see `Shapes.validateContent()`).
    */
-  private context: "body" | "footnote" | "band" = "body";
+  private context: RunWhere = "body";
 
   /** The page each break's stretch sees, by the break's index. */
   private views = new Map<number, Any>();
@@ -331,6 +334,7 @@ export class Validator {
     } else if (!Array.isArray(doc.blocks)) {
       errors.push(err("/blocks", "Doc blocks must be a JSON array."));
     } else {
+      errors.push(...Comments.validate(doc));
       let i = 0;
       for (const stretch of Schema.stretches(doc)) {
         if (stretch.break !== null) {
@@ -344,6 +348,11 @@ export class Validator {
         errors.push(...this.validateBlock(block, `/blocks/${n}`));
       });
       this.validateBookmarks(doc, errors);
+      const shapes = Shapes.count(doc.blocks);
+      if (shapes > Shapes.MAX_SHAPES) {
+        errors.push({ ...err("/blocks", `a document holds at most ${Shapes.MAX_SHAPES} shapes and text boxes (found ${shapes})`), code: "shape_count_exceeded" });
+      }
+      errors.push(...Revisions.validate(doc));
     }
 
     return errors;
@@ -399,6 +408,7 @@ export class Validator {
   /** A run's `bookmark`: a name, not reserved, on a run of body text. Uniqueness is the document's. */
   private validateBookmark(run: Any, path: string): ValidationError[] {
     const bad = (message: string): ValidationError[] => [err(`${path}/bookmark`, message)];
+    if (this.context === "textbox") return []; // refused with the text box's content
     if (hasFootnote(run)) return bad("a footnote mark cannot carry a bookmark; put it on the run before it");
     if (this.context === "band") return bad("a bookmark goes in the body, not in a header or footer");
     if (this.context === "footnote") return bad("a bookmark goes in the body, not in a footnote");
@@ -864,11 +874,38 @@ export class Validator {
         errors.push(...this.validateToc(block, path));
         break;
 
+      case "shape":
+        errors.push(...this.validateShape(block, path));
+        break;
+
       case "hr":
         break;
     }
 
     return errors;
+  }
+
+  /**
+   * A shape or text box: its own keys, then its blocks under the body's rules less what a
+   * text box refuses. In a header, footer or footnote it is refused by type there.
+   */
+  private validateShape(block: Any, path: string): ValidationError[] {
+    if (this.context === "band" || this.context === "footnote") return [];
+    if (this.context === "textbox") {
+      return [{ ...err(path, "a text box cannot hold another shape or text box; put it beside this one"), code: "shape_nested" }];
+    }
+    const errors = Shapes.validateOwn(block, path);
+    if (!Array.isArray(block.blocks)) return errors;
+    this.context = "textbox";
+    try {
+      block.blocks.forEach((child: Any, i: number) => {
+        if (Shapes.TEXTBOX_REFUSED_TYPES.includes(child?.type)) return; // refused below
+        errors.push(...this.validateBlock(child, `${path}/blocks/${i}`));
+      });
+    } finally {
+      this.context = "body";
+    }
+    return [...errors, ...Shapes.validateContent(block.blocks, `${path}/blocks`)];
   }
 
   private validateAlign(block: Any, path: string): ValidationError[] {
@@ -930,6 +967,7 @@ export class Validator {
    */
   private validateFootnote(run: Any, runPath: string): ValidationError[] {
     const at = `${runPath}/footnote`;
+    if (this.context === "textbox") return []; // refused with the text box's content
     if (this.context === "band") {
       return [err(at, "A header or footer cannot hold a footnote.")];
     }

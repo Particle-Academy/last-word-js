@@ -23,6 +23,9 @@ import { OdtReader } from "./reader/odt-reader";
 import { RtfReader } from "./reader/rtf-reader";
 import { Repairer } from "./schema/repairer";
 import { Schema } from "./schema/schema";
+import { Comments } from "./schema/comments";
+import { Revisions } from "./schema/revisions";
+import { Shapes } from "./schema/shapes";
 import { columnCount } from "./schema/columns";
 import { isPlainObject } from "./util";
 import type { Doc, RepairResult, ValidationError, WriteResult } from "./schema/types";
@@ -148,12 +151,36 @@ function withoutDanglingLinks(doc: Doc): Doc {
   return out;
 }
 
+/**
+ * Read options, both about a .docx's tracked changes and both off by default: the read accepts
+ * every one, and says so in `trackedChanges`.
+ *
+ * - `refuseTrackedChanges`: throw `TrackedChangesRefused` when the file holds any.
+ * - `preserveTrackedChanges`: keep them in the model, as `revision` on runs, paragraphs and
+ *   list items, so writing the document back keeps them in the file.
+ */
+export interface ReadOptions {
+  refuseTrackedChanges?: boolean;
+  preserveTrackedChanges?: boolean;
+}
+
+/** The options checked: a string or number where a boolean goes must not quietly read as one or the other. */
+function readOptions(options: ReadOptions = {}): ReadOptions {
+  const { refuseTrackedChanges = false, preserveTrackedChanges = false } = options;
+  if (typeof refuseTrackedChanges !== "boolean") throw new TypeError("The read option refuseTrackedChanges must be a boolean.");
+  if (typeof preserveTrackedChanges !== "boolean") throw new TypeError("The read option preserveTrackedChanges must be a boolean.");
+  if (refuseTrackedChanges && preserveTrackedChanges) {
+    throw new TypeError("The read options refuseTrackedChanges and preserveTrackedChanges cannot both be true: one refuses revisions, the other keeps them.");
+  }
+  return { refuseTrackedChanges, preserveTrackedChanges };
+}
+
 /** The document a supported file holds, read by the reader its content calls for. */
-function readAny(bytes: Uint8Array): Doc {
+function readAny(bytes: Uint8Array, options: ReadOptions): Doc {
   const format = detectFormat(bytes);
   switch (format) {
     case Format.DOCX:
-      return new DocxReader().read(bytes);
+      return new DocxReader(options).read(bytes);
     case Format.ODT:
       return new OdtReader().read(bytes);
     case Format.RTF:
@@ -291,9 +318,12 @@ export const Agent = {
    * Throws `UnsupportedFormatException` for bytes that are none of those,
    * naming what they are when that is knowable (`xls`, `pptx`, …), and a plain
    * `Error` for a file in a supported format that is damaged.
+   *
+   * A .docx's tracked changes are accepted, and the result says so in `trackedChanges`:
+   * writing it back erases them. See `ReadOptions` to refuse such a file, or to keep them.
    */
-  read(input: Uint8Array | ArrayBuffer): Doc {
-    return withoutDanglingLinks(readAny(toU8(input)));
+  read(input: Uint8Array | ArrayBuffer, options?: ReadOptions): Doc {
+    return withoutDanglingLinks(readAny(toU8(input), readOptions(options)));
   },
 
   /**
@@ -324,8 +354,8 @@ export const Agent = {
   },
 
   /** Alias for {@see read}. */
-  fromBytes(input: Uint8Array | ArrayBuffer): Doc {
-    return this.read(input);
+  fromBytes(input: Uint8Array | ArrayBuffer, options?: ReadOptions): Doc {
+    return this.read(input, options);
   },
 
   /** Doc → GFM markdown (the Editor bridge). */
@@ -359,7 +389,7 @@ export const Agent = {
     }
     lines.push(`Blocks: ${blocks.length}`);
     if (blocks.length > 0) lines.push(`Kinds: ${kindCounts(blocks)}`);
-    lines.push(`Words: ${countWords(doc)}`);
+    lines.push(`Words: ${countWords({ ...doc, blocks: Revisions.accepted(blocks) })}`);
 
     // Not blocks, and what an agent editing the document must not break.
     const runs = allRuns({ ...doc, blocks });
@@ -376,6 +406,13 @@ export const Agent = {
       const inside = (doc?.page as Any)?.[kind]?.blocks;
       if (Array.isArray(inside)) lines.push(`Page ${kind}: ${inside.length} blocks${inside.length > 0 ? ` (${kindCounts(inside)})` : ""}`);
     }
+
+    const shapes = Shapes.describe(blocks);
+    if (shapes !== null) lines.push(shapes);
+    const comments = Comments.describe(doc);
+    if (comments !== null) lines.push(comments);
+    const revisions = Revisions.describe({ ...doc, blocks });
+    if (revisions !== null) lines.push(revisions);
 
     // What read() found and could not represent, in PHP's words. Section settings get their
     // own line: writing onto the original as a template carries only its last section.

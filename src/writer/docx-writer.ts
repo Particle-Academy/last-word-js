@@ -5,6 +5,11 @@
  */
 
 import { Xml } from "../helpers/xml";
+import { Shapes } from "../schema/shapes";
+import { CommentsPart, RAW, type Marked } from "./comments-part";
+import { MoveRanges, REVISION_TAGS, continuesOuter, continuesDeletion, revisionParts, revisionSpan } from "./revision-spans";
+import { Revisions } from "../schema/revisions";
+import { innerTwips, shapeDrawing } from "./shape-xml";
 import { DocxTemplate } from "./docx-template";
 import { TEMPLATE_MEDIA, type TemplatePage, type TemplatePart, type TemplateSection } from "./template-section";
 import { parseDataUrl, sniffImageSize } from "../helpers/image-size";
@@ -44,10 +49,14 @@ const EMU_PER_TWIP = 635;
  * Word treats a repeated wp:docPr id as a damaged document. Shared with PHP.
  */
 const CHART_DOCPR_BASE = 10000;
+
+/** Shapes and text boxes number theirs above the charts' (at most `Shapes.MAX_SHAPES`). */
+const SHAPE_DOCPR_BASE = 20000;
 const REL_DOCUMENT = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument";
 const REL_CORE = "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
 const REL_SETTINGS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
 const REL_FOOTNOTES = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes";
+const REL_COMMENTS_EXTENDED = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
 
 /** The mark that opens a footnote's own text: Word's FootnoteReference-styled w:footnoteRef. Shared with PHP. */
 const FOOTNOTE_MARK = `<w:r><w:rPr><w:rStyle w:val="FootnoteReference"/></w:rPr><w:footnoteRef/></w:r>`;
@@ -365,10 +374,15 @@ function tocLevelsOf(block: Any): number {
   return Number.isInteger(levels) && levels >= 1 && levels <= Schema.MAX_HEADING_LEVEL ? levels : Schema.TOC_LEVELS_DEFAULT;
 }
 
+/** An object's entries under the given keys. */
+function pick(value: unknown, keys: readonly string[]): Record<string, unknown> {
+  return isPlainObject(value) ? Object.fromEntries(Object.entries(value).filter(([key]) => keys.includes(key))) : {};
+}
+
 /** Runs as the plain text a toc entry shows for a heading. A footnote mark is nothing. */
 function plainRunText(runs: unknown): string {
   const text = (Array.isArray(runs) ? runs : [])
-    .filter((run: Any) => isPlainObject(run) && !isFootnoteRun(run as Run) && typeof run.text === "string")
+    .filter((run: Any) => isPlainObject(run) && !Revisions.isGone(run) && !isFootnoteRun(run as Run) && typeof run.text === "string")
     .map((run: Any) => run.text as string);
   return text.join("").replace(/\r\n|[\n\t]/g, " ");
 }
@@ -529,6 +543,13 @@ export class DocxWriter {
    */
   private footnotes: string[] = [];
 
+  /** The document's review comments: their parts, and the markers round what they are about. */
+  private comments = new CommentsPart({});
+
+  /** Tracked changes: every `w:id` is numbered from 1 in the order written, whatever the model's ids are. */
+  private revisionId = 0;
+  private moveRanges = new MoveRanges({});
+
   /**
    * word/footnotes.xml's OWN relationships (its links and images), written as
    * `word/_rels/footnotes.xml.rels`, with the hyperlink ids they dedupe on.
@@ -545,6 +566,12 @@ export class DocxWriter {
    * is skipped (validation refuses both there).
    */
   private inBand = false;
+
+  /** True while a text box's blocks render: no bookmark, footnote or shape inside one. */
+  private inTextBox = false;
+
+  /** Shapes written so far: a shape's number, and its stacking order when it floats. */
+  private shapeCount = 0;
 
   /** A `{blocks}` band's OWN relationships, part name => rels, written as `word/_rels/{name}.xml.rels`. */
   private bandRels = new Map<string, Rel[]>();
@@ -926,10 +953,15 @@ export class DocxWriter {
     this.drawingIdOffset = this.template?.section()?.maxDrawingId ?? 0;
     this.charts = [];
     this.footnotes = [];
+    this.comments = new CommentsPart(doc);
+    this.revisionId = 0;
+    this.moveRanges = new MoveRanges(doc);
     this.footnoteRels = [];
     this.footnoteHyperlinkIds = new Map();
     this.inFootnote = false;
     this.inBand = false;
+    this.inTextBox = false;
+    this.shapeCount = 0;
     this.bandRels = new Map();
     this.bookmarkId = 0;
     this.bookmarkNames = new Map();
@@ -990,6 +1022,8 @@ export class DocxWriter {
         files.push({ name: "word/_rels/footnotes.xml.rels", data: encode(this.relsXml(this.footnoteRels)) });
       }
     }
+    if (this.comments.has()) files.push({ name: "word/comments.xml", data: encode(this.comments.commentsXml()) });
+    if (this.comments.hasExtended()) files.push({ name: "word/commentsExtended.xml", data: encode(this.comments.extendedXml()) });
     files.push({ name: "word/_rels/document.xml.rels", data: encode(this.documentRelsXml()) });
     for (const m of this.media) {
       files.push({ name: `word/media/${m.name}`, data: m.bytes });
@@ -1021,6 +1055,12 @@ export class DocxWriter {
       // single two-row table in Word, with the first table's column grid
       // imposed on the second. PHP and Python have always done this; the port
       // did not, and its own reference document has adjacent tables.
+      // Never reached by a valid document; its text is written rather than dropped.
+      if (type === "shape" && (this.inBand || this.inFootnote || this.inTextBox)) {
+        out += this.renderBlocks(Shapes.flatten((block as Any).blocks), ctx);
+        prevWasTable = false;
+        continue;
+      }
       if (this.inBand && (Schema.BAND_REFUSED_TYPES as readonly string[]).includes(type)) {
         continue; // validation refuses these in a band; unvalidated, they are nothing
       }
@@ -1056,6 +1096,8 @@ export class DocxWriter {
         return this.renderImage(block);
       case "chart":
         return this.renderChart(block);
+      case "shape":
+        return this.renderShape(block);
       case "pageBreak":
         return `<w:p><w:r><w:br w:type="page"/></w:r></w:p>`;
       case "columnBreak":
@@ -1074,12 +1116,35 @@ export class DocxWriter {
     }
   }
 
+  /**
+   * A shape or text box, in its own paragraph: inline, or floating from that paragraph when
+   * it has an anchor. A text box's blocks are laid out against the box's inner width.
+   */
+  private renderShape(block: Any): string {
+    const n = ++this.shapeCount;
+    let content: string | null = null;
+    if (Array.isArray(block.blocks)) {
+      const width = this.contentWidth;
+      this.contentWidth = innerTwips(block);
+      this.inTextBox = true;
+      try {
+        content = this.renderBlocks(block.blocks, {});
+      } finally {
+        this.inTextBox = false;
+        this.contentWidth = width;
+      }
+      // The format needs a block here, and Word wants a paragraph last, as in a cell.
+      if (!content.endsWith("</w:p>")) content += "<w:p/>";
+    }
+    return `<w:p><w:r>${shapeDrawing(block, content, this.drawingIdOffset + SHAPE_DOCPR_BASE + n, n)}</w:r></w:p>`;
+  }
+
   /** A heading's runs, inside the `_Toc` bookmark a table of contents links to when one lists it. */
   private headingRuns(block: Any): string {
     const level = clampLevel(block.level);
     const runs = this.renderRuns(block.runs ?? []);
     const text = phpTrim(plainRunText(block.runs));
-    if (level > this.tocLevels || text === "" || this.inBand || this.inFootnote) return runs;
+    if (level > this.tocLevels || text === "" || this.inBand || this.inFootnote || this.inTextBox) return runs;
     const name = `_Toc${this.tocHeadings.length + 1}`;
     this.tocHeadings.push({ level, text, name });
     return this.bookmarked(name, runs);
@@ -1125,6 +1190,20 @@ export class DocxWriter {
    * pStyle, keepNext, numPr, pBdr, shd, spacing, ind, jc, outlineLvl.
    */
   private pPr(block: Any, style: string | null, numPr: string | null = null): string {
+    let inner = this.pPrInner(block, style, numPr);
+    if (!this.inBand && isPlainObject(block?.revision)) {
+      // The mark's insertion or deletion, then the properties it had before, its style unchanged.
+      inner += this.markRevisionXml(block);
+      const format = block.revision.format;
+      if (isPlainObject(format)) {
+        const old = this.pPrInner(pick(format.from, Revisions.PARAGRAPH_FORMAT_KEYS), style, numPr);
+        inner += `<w:pPrChange${this.revisionAttrs(format)}>${old === "" ? "<w:pPr/>" : `<w:pPr>${old}</w:pPr>`}</w:pPrChange>`;
+      }
+    }
+    return inner === "" ? "" : `<w:pPr>${inner}</w:pPr>`;
+  }
+
+  private pPrInner(block: Any, style: string | null, numPr: string | null): string {
     let inner = "";
     if (style) inner += `<w:pStyle w:val="${Xml.attr(style)}"/>`;
     if (block?.keepNext === true) inner += `<w:keepNext/>`;
@@ -1160,43 +1239,178 @@ export class DocxWriter {
       if (jc) inner += `<w:jc w:val="${jc}"/>`;
     }
 
-    return inner === "" ? "" : `<w:pPr>${inner}</w:pPr>`;
+    return inner;
   }
 
   // ── Runs ──────────────────────────────────────────────────────────────────
 
   private renderRuns(runs: Run[]): string {
+    const marked: Marked[] = this.inBand || this.inFootnote ? runs : this.comments.marks(runs);
+    if (!this.inBand && marked.some((run) => isPlainObject(run?.revision))) return this.renderRevisedRuns(marked);
+    return this.renderMarkedRuns(marked);
+  }
+
+  private renderMarkedRuns(runs: Marked[]): string {
     let out = "";
     for (const run of runs) {
+      const raw = run?.[RAW];
+      if (raw !== undefined) {
+        out += raw;
+        continue;
+      }
       if (isFootnoteRun(run)) {
         // The mark only: a footnote run carries no text, so no link either.
         // Unvalidated text typed on the mark is written before it rather than
         // lost, which is what repair does.
         if (typeof run.text === "string" && run.text !== "") {
-          const { footnote: _note, ...plain } = run as Any;
+          const { footnote: _note, comments: _comments, ...plain } = run as Any;
           out += this.renderRuns([plain as Run]);
         }
         out += this.renderFootnoteRun(run);
         continue;
       }
       if (typeof run?.text !== "string") continue;
-      let xml = this.renderRun(run, Boolean(run.link));
-      if (run.link) {
-        const target = run.link.startsWith("#") ? run.link.slice(1) : null;
-        // An internal link is an anchor, with no relationship; validation has checked it exists.
-        const to = Schema.isBookmarkName(target)
-          ? `w:anchor="${Xml.attr(this.bookmarkNames.get(foldCase(target)) ?? target)}"`
-          : `r:id="${this.hyperlinkRel(run.link)}"`;
-        xml = `<w:hyperlink ${to} w:history="1">${xml}</w:hyperlink>`;
-      }
-      // A bookmark spans its run, link and all; an empty run makes it a point.
-      if (Schema.isBookmarkName(run.bookmark) && !this.inBand && !this.inFootnote) xml = this.bookmarked(run.bookmark, xml);
-      out += xml;
+      out += this.withBookmark(run, this.withLink(run.link, this.renderRun(run)));
     }
     return out;
   }
 
-  private renderRun(run: Run, linked: boolean): string {
+  /** A hyperlink around markup: an anchor for an internal link, a relationship for any other. */
+  private withLink(link: string | null | undefined, xml: string): string {
+    if (!link) return xml;
+    const target = link.startsWith("#") ? link.slice(1) : null;
+    // An internal link is an anchor, with no relationship; validation has checked it exists.
+    const to = Schema.isBookmarkName(target)
+      ? `w:anchor="${Xml.attr(this.bookmarkNames.get(foldCase(target)) ?? target)}"`
+      : `r:id="${this.hyperlinkRel(link)}"`;
+    return `<w:hyperlink ${to} w:history="1">${xml}</w:hyperlink>`;
+  }
+
+  /** A bookmark spans its run, link and all; an empty run makes it a point. */
+  private withBookmark(run: Run, xml: string): string {
+    if (!Schema.isBookmarkName(run.bookmark) || this.inBand || this.inFootnote || this.inTextBox) return xml;
+    return this.bookmarked(run.bookmark, xml);
+  }
+
+  // ── Tracked changes ───────────────────────────────────────────────────────
+
+  /**
+   * Runs, some carrying a revision, in the elements Word wraps them in: w:ins or w:moveTo
+   * outermost, a w:del or w:moveFrom inside them (a deletion inside an insertion), a hyperlink
+   * outside both. Runs sharing an id are one element; a move's, in each direction, sit inside
+   * one range. A review comment's markers inside one revision stay inside it. Mirrors PHP
+   * `renderRevisedRuns()`.
+   */
+  private renderRevisedRuns(runs: Marked[]): string {
+    let xml = "";
+    for (let i = 0; i < runs.length; ) {
+      const run = runs[i]!;
+      const { arrival, departure } = revisionParts(run);
+      const outer = arrival ?? departure;
+      if (outer === null || run[RAW] !== undefined) {
+        // No revision element: only a formatting change, or none, which goes the ordinary way.
+        xml += this.renderMarkedRuns([run]);
+        i++;
+        continue;
+      }
+      const end = revisionSpan(runs, i, continuesOuter(run));
+      const group = runs.slice(i, end);
+      i = end;
+      const [kind, entry] = outer;
+      const start = this.moveRangeStart(kind, entry);
+      let body = `<w:${REVISION_TAGS[kind]}${this.revisionAttrs(entry)}>`;
+      for (let k = 0; k < group.length; ) {
+        const inner = arrival !== null && group[k]![RAW] === undefined ? revisionParts(group[k]!).departure : null;
+        if (inner === null) {
+          body += this.renderRevisedRun(group[k++]!, arrival === null);
+          continue;
+        }
+        const stop = revisionSpan(group, k, continuesDeletion(group[k]!));
+        body += `<w:${REVISION_TAGS[inner[0]]}${this.revisionAttrs(inner[1])}>`;
+        while (k < stop) body += this.renderRevisedRun(group[k++]!, true);
+        body += `</w:${REVISION_TAGS[inner[0]]}>`;
+      }
+      body += `</w:${REVISION_TAGS[kind]}>`;
+      const real = group.filter((one) => one[RAW] === undefined).length;
+      xml += start + this.withLink(isFootnoteRun(run) ? null : run.link, body) + this.moveRangeEnd(kind, entry, real);
+    }
+    return xml;
+  }
+
+  /** One run inside a revision's element: a comment's marker, a footnote mark, or the run with its bookmark. */
+  private renderRevisedRun(run: Marked, deleted: boolean): string {
+    if (run[RAW] !== undefined) return run[RAW];
+    return isFootnoteRun(run) ? this.renderFootnoteRun(run) : this.withBookmark(run, this.renderRun(run, deleted));
+  }
+
+  /** ` w:id="N" w:author="..." w:date="..."`, the next id taken. No date unless the model has one. */
+  private revisionAttrs(entry: Any): string {
+    const date = typeof entry.date === "string" && entry.date !== "" ? ` w:date="${Xml.attr(entry.date)}"` : "";
+    return ` w:id="${++this.revisionId}" w:author="${Xml.attr(String(entry.author ?? ""))}"${date}`;
+  }
+
+  private moveRangeStart(kind: string, entry: Any): string {
+    const range = this.inFootnote ? null : this.moveRanges.get(kind, entry);
+    if (range === null || range.seen > 0) return "";
+    const attrs = this.revisionAttrs(entry);
+    range.id = this.revisionId;
+    return `<w:${kind}RangeStart${attrs} w:name="${Xml.attr(entry.name)}"/>`;
+  }
+
+  private moveRangeEnd(kind: string, entry: Any, runs: number): string {
+    const range = this.inFootnote ? null : this.moveRanges.get(kind, entry);
+    if (range === null) return "";
+    range.seen += runs;
+    return range.seen < range.total ? "" : `<w:${kind}RangeEnd w:id="${range.id}"/>`;
+  }
+
+  /** The paragraph mark's rPr when its insertion or deletion is tracked, else "". */
+  private markRevisionXml(owner: Any): string {
+    let mark = "";
+    for (const [kind, tag] of [["insert", "ins"], ["delete", "del"]] as const) {
+      if (isPlainObject(owner.revision[kind])) mark += `<w:${tag}${this.revisionAttrs(owner.revision[kind])}/>`;
+    }
+    return mark === "" ? "" : `<w:rPr>${mark}</w:rPr>`;
+  }
+
+  /** `deleted`: inside a w:del or w:moveFrom, where the text is w:delText. */
+  private renderRun(run: Run, deleted = false): string {
+    let rPr = DocxWriter.rPrInner(run);
+    const format = !this.inBand && isPlainObject(run.revision) ? (run.revision as Any).format : undefined;
+    if (isPlainObject(format)) {
+      // The properties the run had before, last in its rPr. The link's own style is not part of the change.
+      const old = DocxWriter.rPrInner({ ...pick(format.from, Revisions.RUN_FORMAT_KEYS), text: "", ...(run.link ? { link: run.link } : {}) });
+      rPr += `<w:rPrChange${this.revisionAttrs(format)}>${old === "" ? "<w:rPr/>" : `<w:rPr>${old}</w:rPr>`}</w:rPrChange>`;
+    }
+    const pr = rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`;
+    if (deleted) return `<w:r>${pr}${DocxWriter.runBody(run.text, "delText")}</w:r>`;
+
+    // A run's `field`: one allow-listed token as a live field, its text the cached result.
+    if (Schema.isFieldToken(run.field)) {
+      const token = Schema.splitFieldTokens(run.field)[0] as FieldToken;
+      return this.fieldRuns(token.name, token.instruction, `<w:r>${pr}`, run.text !== "" ? run.text : null);
+    }
+
+    // In a `{blocks}` band (PHP 0.14.0, last-word#6) the field tokens are live
+    // fields, as in a band's slots: complex fields, every piece in this run's
+    // formatting. In the body they are literal text, as always.
+    if (this.inBand && Schema.FIELD_TOKEN.test(run.text)) {
+      let out = "";
+      for (const piece of Schema.splitFieldTokens(run.text)) {
+        out +=
+          typeof piece === "string"
+            ? `<w:r>${pr}${DocxWriter.runBody(piece)}</w:r>`
+            : this.fieldRuns(piece.name, piece.instruction, `<w:r>${pr}`);
+      }
+      return out;
+    }
+
+    return `<w:r>${pr}${DocxWriter.runBody(run.text)}</w:r>`;
+  }
+
+  /** A run's rPr children, without the wrapper: "" for a plain run. */
+  private static rPrInner(run: Run): string {
+    const linked = Boolean(run.link);
     // rPr children in CT_RPr schema order — it is an xsd:sequence, so this is
     // the schema's order and not a preference:
     // rStyle, rFonts, b, i, smallCaps, strike, color, spacing, sz, szCs, u, shd
@@ -1237,40 +1451,18 @@ export class DocxWriter {
     // Exact-hex highlight via run shading — w:highlight only takes named
     // colors; the reader maps both back to `highlight`.
     rPr += shadingXml(run.highlight);
-    const pr = rPr === "" ? "" : `<w:rPr>${rPr}</w:rPr>`;
-
-    // A run's `field`: one allow-listed token as a live field, its text the cached result.
-    if (Schema.isFieldToken(run.field)) {
-      const token = Schema.splitFieldTokens(run.field)[0] as FieldToken;
-      return this.fieldRuns(token.name, token.instruction, `<w:r>${pr}`, run.text !== "" ? run.text : null);
-    }
-
-    // In a `{blocks}` band (PHP 0.14.0, last-word#6) the field tokens are live
-    // fields, as in a band's slots: complex fields, every piece in this run's
-    // formatting. In the body they are literal text, as always.
-    if (this.inBand && Schema.FIELD_TOKEN.test(run.text)) {
-      let out = "";
-      for (const piece of Schema.splitFieldTokens(run.text)) {
-        out +=
-          typeof piece === "string"
-            ? `<w:r>${pr}${DocxWriter.runBody(piece)}</w:r>`
-            : this.fieldRuns(piece.name, piece.instruction, `<w:r>${pr}`);
-      }
-      return out;
-    }
-
-    return `<w:r>${pr}${DocxWriter.runBody(run.text)}</w:r>`;
+    return rPr;
   }
 
   /** Run text as w:t pieces, a newline as a soft line break (w:br). */
-  private static runBody(text: string): string {
+  private static runBody(text: string, tag = "t"): string {
     const parts = text.split("\n");
     let content = "";
     parts.forEach((part, i) => {
       if (i > 0) content += `<w:br/>`;
-      if (part !== "") content += `<w:t xml:space="preserve">${Xml.text(part)}</w:t>`;
+      if (part !== "") content += `<w:${tag} xml:space="preserve">${Xml.text(part)}</w:${tag}>`;
     });
-    if (content === "") content = `<w:t xml:space="preserve"></w:t>`;
+    if (content === "") content = `<w:${tag} xml:space="preserve"></w:${tag}>`;
     return content;
   }
 
@@ -1291,7 +1483,7 @@ export class DocxWriter {
   private renderFootnoteRun(run: Any): string {
     const note = run.footnote;
     const blocks: Block[] = isPlainObject(note) && Array.isArray((note as Any).blocks) ? (note as Any).blocks : [];
-    if (this.inBand || this.inFootnote || blocks.length === 0) return "";
+    if (this.inBand || this.inFootnote || this.inTextBox || blocks.length === 0) return "";
 
     const [rels, hyperlinkIds] = [this.rels, this.hyperlinkIds];
     [this.rels, this.hyperlinkIds] = [this.footnoteRels, this.footnoteHyperlinkIds];
@@ -1696,6 +1888,12 @@ export class DocxWriter {
     if (this.footnotes.length > 0) {
       overrides += `<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/>`;
     }
+    if (this.comments.has()) {
+      overrides += `<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>`;
+    }
+    if (this.comments.hasExtended()) {
+      overrides += `<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml"/>`;
+    }
     this.charts.forEach((_, i) => {
       overrides += `<Override PartName="/word/charts/chart${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`;
     });
@@ -1750,6 +1948,12 @@ export class DocxWriter {
     }
     if (this.footnotes.length > 0) {
       parts.push({ id: "rIdFootnotes", type: REL_FOOTNOTES, target: "footnotes.xml", external: false });
+    }
+    if (this.comments.has()) {
+      parts.push({ id: "rIdComments", type: `${REL_BASE}/comments`, target: "comments.xml", external: false });
+    }
+    if (this.comments.hasExtended()) {
+      parts.push({ id: "rIdCommentsExtended", type: REL_COMMENTS_EXTENDED, target: "commentsExtended.xml", external: false });
     }
     for (const b of this.bands) {
       parts.push({ id: `rId${capitalise(b.name)}`, type: `${REL_BASE}/${b.kind}`, target: `${b.name}.xml`, external: false });
@@ -1885,6 +2089,21 @@ export class DocxWriter {
         `<w:style w:type="character" w:styleId="FootnoteReference">` +
         `<w:name w:val="footnote reference"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/>` +
         `<w:rPr><w:vertAlign w:val="superscript"/></w:rPr>` +
+        `</w:style>`;
+    }
+
+    // Only with a comment, for the same reason, and under Word's own names.
+    if (this.comments.has()) {
+      styles["CommentText"] =
+        `<w:style w:type="paragraph" w:styleId="CommentText">` +
+        `<w:name w:val="annotation text"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/>` +
+        `<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>` +
+        `<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>` +
+        `</w:style>`;
+      styles["CommentReference"] =
+        `<w:style w:type="character" w:styleId="CommentReference">` +
+        `<w:name w:val="annotation reference"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/>` +
+        `<w:rPr><w:sz w:val="16"/><w:szCs w:val="16"/></w:rPr>` +
         `</w:style>`;
     }
 

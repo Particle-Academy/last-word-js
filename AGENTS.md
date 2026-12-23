@@ -149,6 +149,329 @@ a break's `page`; a `columnBreak` block moves on to the next column early:
 - The agent guide does not teach these yet (it is shared byte for byte with PHP
   and Python).
 
+## Text boxes and shapes
+
+A `shape` block is a drawn shape: a box, an ellipse, an arrow, a callout, a
+line. Give it `blocks` and it is a **text box**: a sidebar, a pull quote, a
+boxed note. Inline by default (it sits in the flow like an image); give it an
+`anchor` to float it beside the text.
+
+```json
+{"blocks": [
+  {"type": "paragraph", "runs": [{"text": "Body text the sidebar sits beside."}]},
+  {"type": "shape", "geometry": "roundRect", "widthPx": 192, "heightPx": 288,
+   "fill": "#F3F6FA", "outline": {"color": "#1F6FEB", "width": 1.5},
+   "anchor": {"horizontal": {"relativeTo": "margin", "align": "right"},
+              "vertical": {"relativeTo": "paragraph", "offset": 0}, "wrap": "square"},
+   "blocks": [{"type": "heading", "level": 3, "runs": [{"text": "Key figures"}]},
+              {"type": "list", "items": [{"runs": [{"text": "Revenue up 18%"}]}]}]},
+  {"type": "shape", "geometry": "line", "widthPx": 624, "heightPx": 0,
+   "outline": {"width": 2, "tailEnd": "triangle"}}
+]}
+```
+
+| field | unit / values | default |
+|---|---|---|
+| `geometry` | a preset: `rect`, `roundRect`, `ellipse`, `triangle`, `diamond`, `star5`, `rightArrow`, `chevron`, `wedgeRectCallout`, `flowChartDecision`, `line`, `straightConnector1` ... (the full list is in `jsonSchema()`) | `rect` |
+| `widthPx`, `heightPx` | **px at 96 dpi** (96 = one inch), 0 to 2112 (22 inches); required. Only a line may be 0 in one of them | |
+| `fill` | `#RRGGBB` | none (the page shows through) |
+| `outline.color` | `#RRGGBB` | `#000000` |
+| `outline.width` | **points**, above 0, at most 100 | 0.75 |
+| `outline.style` | `solid`, `dashed`, `dotted`, `none` (removes it) | `solid` |
+| `outline.headEnd`, `outline.tailEnd` | arrowheads: `none`, `triangle`, `stealth`, `diamond`, `oval`, `arrow` | `none` |
+| `flipH`, `flipV` | booleans; `flipV` makes a line rise left to right | false |
+| `blocks` | the text box's content: the body's blocks less `chart`, `pageBreak`, `toc`, `columnBreak` and `shape` | none (a plain shape) |
+| `verticalAlign` | `top`, `middle`, `bottom`; text boxes only | `top` |
+| `alt` | alternative text | |
+| `anchor` | see *Floating drawings* below | inline |
+
+- **Where:** the body, a quote and a table cell. A header, a footer and a
+  footnote refuse it (Word's watermarks come later). A text box never holds
+  another one (`shape_nested`). Its runs carry no `footnote`, `bookmark` or
+  `revision` (`shape_content_refused`), and, as everywhere, no review
+  `comments` outside body text (`comment_outside_body`). A `link` in a text box
+  may jump to a body bookmark.
+- **Caps:** `Shapes.MAX_SHAPES` (1,000) per document, wherever they sit;
+  `MAX_BOX_BLOCKS` (500, counted at every depth: list items and table cells
+  too) and `MAX_BOX_TEXT` (32,768 characters) per text box.
+- **Errors carry a `code`:** `shape_invalid`, `shape_geometry_unknown`,
+  `shape_size_invalid`, `shape_text_on_line`, `shape_nested`,
+  `shape_content_refused`, `shape_content_too_large`, `shape_count_exceeded`,
+  and the anchor's below.
+- **`validateAndRepair()` never drops text.** An unknown preset becomes `rect`, a
+  bad size the default (240 x 120) or the cap, a bad fill or outline key goes. A
+  shape where none may go (header, footer, footnote, another text box, past the
+  cap) becomes its blocks, in place. What a full text box cannot hold, whole
+  blocks from the first that does not fit, follows the box. A footnote typed in a
+  text box follows the box too, a tracked change in one is accepted, a bookmark
+  in one is dropped (its text stays).
+- **Reading:** DrawingML `wps:wsp` (Word 2010 and later) and VML (`w:pict`:
+  `v:rect`, `v:roundrect`, `v:oval`, `v:line`, `v:shape` with a text box) are
+  read. Of an `mc:AlternateContent`, ONE branch is read (the DrawingML choice,
+  else the VML fallback), never both. Every number is range-checked before use:
+  sizes and offsets past the caps clamp, unreadable ones take the default. What
+  the model cannot hold is reported in `unrepresented` (`where: "/blocks"`,
+  counts only) and never costs text: `format-approximated` (an unknown preset or
+  custom geometry read as `rect`, a gradient or theme fill, a rotation, anything
+  read from VML), `layout-not-preserved` (a size or position out of range, a
+  position frame the model does not name, a vertical `align` from the paragraph,
+  which Word cannot make, read as offset 0, text a full box could not hold), and
+  `shape` (a shape read as its text: one inside another text box, in a footnote,
+  past the cap, behind more than 8 nested `mc:AlternateContent` inside a
+  paragraph or run, or a choice the reader does not understand with no
+  fallback; in a header or footer it is reported at `/page/header` or
+  `/page/footer`). Between paragraphs, `mc:AlternateContent` is followed to any
+  depth, so the paragraphs and tables under it are always read. A footnote
+  in a text box is read after the box (`nested-block`); a tracked change in one
+  is accepted (`tracked-change`, with `preserveTrackedChanges`). A VML picture is
+  still not read. Shapes in a header or footer are read as before (dropped and
+  listed).
+- **Other views:** `describe()` says `Shapes: 3 (2 text boxes, 1 floating)` and
+  counts a text box's words. `toMarkdown()` keeps a text box's blocks as ordinary
+  blocks.
+- **.docx only.** fine-print and last-word-ui do not have `shape` yet; see the
+  contract below.
+
+## Floating drawings (`anchor`)
+
+ONE `anchor` object for every drawing that floats: shapes and text boxes now,
+anchored pictures (CC-fancy-0055) on the same model. Absent, the drawing is
+inline (`wp:inline`); present, even `{}`, it floats (`wp:anchor`).
+
+| field | unit / values | default |
+|---|---|---|
+| `horizontal.relativeTo` | `page`, `margin`, `column`, `character` | `column` |
+| `vertical.relativeTo` | `page`, `margin`, `paragraph`, `line` | `paragraph` |
+| `horizontal.offset`, `vertical.offset` | **points** from the frame's top-left corner, negative allowed, -1584 to 1584 | 0 |
+| `horizontal.align` | `left`, `center`, `right`, `inside`, `outside` (instead of `offset`, never both) | |
+| `vertical.align` | `top`, `center`, `bottom`, `inside`, `outside`; only with `relativeTo` `page`, `margin` or `line`. Word cannot align to a paragraph (the default), so that is refused with `anchor_invalid`: use `offset` | |
+| `wrap` | `square`, `tight`, `through`, `topAndBottom`, `behind`, `inFront` | `square` |
+| `allowOverlap` | boolean: may other floating drawings overlap this one | true |
+
+- Size is never in the anchor: it is the drawing's own `widthPx` / `heightPx`
+  (px). Position is points, as `page.margins` are.
+- `behind` and `inFront` are Word's "Behind Text" and "In Front of Text"
+  (`wp:wrapNone`, `behindDoc` 1 or 0). Within a layer, a later floating drawing
+  is drawn over an earlier one: document order is stacking order. `tight` and
+  `through` wrap round the drawing's rectangle.
+- **Errors:** `anchor_invalid` (not an object, an unknown key, a frame or align
+  the axis does not take, offset with align), `anchor_offset_invalid`,
+  `anchor_wrap_invalid`, `anchor_overlap_invalid`. No message repeats a key the
+  document made up. Repair resets a bad frame to its default, clamps an offset,
+  sets a bad wrap to `square`, and makes a drawing whose anchor is not an object
+  inline.
+- **Read back in full:** both axes, `wrap` and `allowOverlap`, whatever the
+  document gave, so a read model writes the same bytes again. A frame the model
+  does not name (`leftMargin`, `insideMargin` ...) reads as `page` with the
+  offset kept, reported `layout-not-preserved`; so does a missing position or
+  wrap (`inFront`). Stacking is read from document order, not from the file's
+  `relativeHeight`.
+- **The contract for a renderer that cannot place a floating drawing**
+  (fine-print, last-word-ui; Fancy pins it in conformance): draw it
+  inline at its paragraph and report `layout-not-preserved`. One that cannot
+  draw a `shape` draws its `blocks` as ordinary blocks and reports `shape`.
+  Dropping the text is a bug. Today fine-print refuses a `shape` block (unknown
+  type) and last-word-ui draws nothing for one: hand them a document with shapes
+  only after replacing each shape with its `blocks`.
+
+## Review comments
+
+Word review comments are in the model, written and read back. A comment lives in
+the document's top-level `comments` list; the text it is about is the body runs
+whose `comments` list names its id:
+
+```ts
+const doc = {
+  blocks: [
+    { type: "paragraph", runs: [
+      { text: "Revenue grew " },
+      { text: "18%", comments: ["c1"] },
+      { text: " on the prior year." },
+      { text: "", comments: ["c3"] }, // a point comment
+    ] },
+  ],
+  comments: [
+    { id: "c1", author: "Ann Reviewer", initials: "AR", date: "2026-11-21T09:30:00Z", text: "Is this audited?" },
+    { id: "c2", author: "Bo Editor", text: "Yes, FY2026.", replyTo: "c1", done: true },
+    { id: "c3", author: "Bo Editor", text: "Add the source.\nSecond paragraph." },
+  ],
+};
+```
+
+- **Comment fields:** `id` (ASCII, `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`, unique),
+  `author` (required), `initials`, `date` (ISO 8601 date-time), `text` (required;
+  `\n` starts a paragraph, `\t` is a tab), `replyTo`, `done`. Nothing else.
+- **A range is the runs that name the id, consecutive in reading order.** It may
+  cross paragraphs, list items, table cells and quotes, and comments may overlap
+  (`"comments": ["c1", "c2"]`). A gap is refused (`comment_range_broken`): use two
+  comments. A run with `text: ""` that names an id is a point. A footnote mark
+  may carry `comments` too.
+- **Threads:** a reply names the FIRST comment of its thread in `replyTo` (Word
+  threads are one level) and no run names it; Word puts it on the thread's
+  range. `done` is Word's "Resolve".
+- **Body only.** A comment in a header, footer or footnote is refused
+  (`comment_outside_body`): Word does not allow one in a header or footer, and
+  this package does not anchor one in a footnote's text. On read they are not
+  read, and are reported.
+- **`author` and `initials` are labels, not identities.** Nothing here trusts
+  them. They are still refused when they hold control characters, bidi
+  controls, zero-width characters, or a space of any kind at either end (an
+  override can make one name display as another). `validateAndRepair()` strips
+  those, but never invents an author.
+- **Caps:** `Comments.MAX_COMMENTS` (10,000) per document,
+  `Comments.MAX_PER_RUN` (32) on one run, `Comments.MAX_TEXT` (32,768
+  characters) per text, `MAX_AUTHOR` 255, `MAX_INITIALS` 16.
+- **Errors carry a `code`:** `comment_invalid`, `comment_id_invalid`,
+  `comment_id_duplicate`, `comment_author_invalid`, `comment_initials_invalid`,
+  `comment_date_invalid`, `comment_text_invalid`, `comment_text_too_long`,
+  `comment_reply_invalid`, `comment_count_exceeded`, `comment_unknown`,
+  `comment_reply_anchored`, `comment_anchor_invalid`, `comment_overlap_exceeded`,
+  `comment_range_broken`, `comment_unanchored`, `comment_outside_body`.
+  `validateAndRepair()` drops anchors it cannot keep, keeps a broken range's
+  first stretch, and drops a comment nothing anchors with its replies.
+- **Reading:** ids come back as `c1`, `c2` ... in the file's order, so a document
+  that uses those ids reads back as it was written. A range without an end
+  closes at its reference; one that never closes is dropped, not stretched to
+  the end of the document. A reference with no range is a point. Every comment
+  dropped (unanchored, outside the body, over a cap) is counted in
+  `unrepresented` as `{where: "/comments", kind: "comment", count}`, and a text
+  cut at the cap as `{where: "/comments/<n>/text", kind: "comment", count: 1}`.
+- **No timestamp is added.** `w:date` is written only when the model has a
+  `date`, so `toBytes()` stays deterministic.
+- **`toMarkdown()` does not carry comments.** The text they are about stays.
+- **.docx only.** The .doc, .odt and .rtf readers read no comments.
+
+## Tracked changes (reading)
+
+**Read-then-write flattens revisions unless you check this signal.** The reader
+ACCEPTS every tracked change in a .docx as it reads: an insertion's text is kept,
+a deletion's text is dropped, a move lands at its destination, and a formatting
+change keeps the new formatting. A paragraph whose mark is deleted joins the
+paragraph after it, as Word's Accept All joins them. Writing the
+result back erases a person's pending tracked changes for good.
+
+The read result says when that happened, beside `meta` and `unrepresented`:
+
+```ts
+const read = Agent.read(docx);
+// { present: true, insertions: 3, deletions: 1, moves: 1, formatChanges: 2 }
+if (read.trackedChanges?.present) {
+    // stop, or ask the person to accept or reject them in Word first
+}
+```
+
+- `trackedChanges` is **absent** when the file holds no revisions, so a clean
+  document reads exactly as before. Counts cover every `word/*.xml` part
+  (body, headers, footers, footnotes, comments). `insertions` counts `w:ins` and
+  `w:cellIns` (a paragraph mark or table row counts too), `deletions` `w:del` and
+  `w:cellDel`, `moves` moved passages, `formatChanges` `w:rPrChange`,
+  `w:pPrChange`, the section, table, row, cell and numbering changes, and
+  `w:cellMerge`. Counts only, never document text.
+- **To fail instead of flattening**, pass `{ refuseTrackedChanges: true }` to
+  `read()` or `fromBytes()`. A .docx with any revision then throws
+  `TrackedChangesRefused`: `reason` is
+  `tracked_changes_present`, and `insertions`, `deletions`, `moves` and
+  `formatChanges` hold the counts (the message names them too). A clean file
+  reads normally. A non-boolean value throws a `TypeError`.
+- **The default is unchanged:** without the option, revisions are still accepted.
+  To keep them instead, see *Tracked changes (writing and keeping)* below.
+- **.docx and .dotx only.** The .doc, .odt and .rtf readers do not detect
+  revisions, so neither the field nor the option says anything about them.
+
+## Tracked changes (writing and keeping)
+
+**To keep a person's tracked changes through read-edit-write, read with
+`preserveTrackedChanges`.** The revisions then come back in the model, and
+writing it produces them again:
+
+```ts
+const read = Agent.read(docx, { preserveTrackedChanges: true });
+const doc = {
+  blocks: [
+    { type: "paragraph", runs: [
+      { text: "The fee is " },
+      { text: "ten", revision: { delete: { id: "r1", author: "Ann Editor", date: "2026-11-20T10:00:00Z" } } },
+      { text: "twelve", revision: { insert: { id: "r2", author: "Ann Editor" } } },
+      { text: " pounds", bold: true, revision: { format: { id: "r3", author: "Bo", from: {} } } },
+    ] },
+    { type: "paragraph", runs: [{ text: "A new clause." }], revision: { insert: { id: "r4", author: "Ann Editor" } } },
+  ],
+};
+```
+
+- **A run's `revision`:** `insert` (typed with tracking on), `delete` (deleted;
+  the text stays in the run), `moveFrom` / `moveTo` (moved away from here / to
+  here, with a `name` that is the same on both ends, and the same text: a
+  pair whose texts differ is refused, `revision_move_mismatch`), `format` (formatting
+  changed; `from` is the run's formatting before, as run keys, `{}` for none).
+  `insert` with `delete` is a deletion inside an insertion. Refused together:
+  `insert` + `moveTo`, `delete` + `moveFrom`, `moveFrom` + anything but `format`.
+- **A paragraph's or heading's `revision`:** `insert` / `delete` are its
+  paragraph MARK (a new paragraph; one joined to the next when accepted), and
+  `format` is a paragraph-properties change, `from` holding the properties
+  before. The style is kept as it is. A list item takes `insert` / `delete`.
+- **Entry fields:** `id` (ASCII, `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`), `author`
+  (required), `date` (ISO 8601 date-time), and `name` on a move (same pattern).
+  Runs that carry the same id are ONE revision: consecutive runs of one paragraph
+  with the same link (a deletion inside an insertion also keeps one insertion).
+  A move's runs, each direction, are consecutive in reading order and may cross
+  paragraphs. Anything else is refused (`revision_range_broken`); give the run
+  its own id.
+- **Where:** body text, table cells, quotes and footnotes. A move is body text
+  only (`revision_move_outside_body`). Headers and footers carry none
+  (`revision_in_band`): on read they come back as the default read gives them,
+  with the count in `unrepresented` at `/page`.
+- **`author` is a label, not an identity.** Nothing here trusts it. It is still
+  refused when it holds control characters, bidi controls, zero-width
+  characters, line or paragraph separators, or a space of any kind at either end.
+  `validateAndRepair()` strips those, drops a bad date and gives a missing id
+  one; it never drops a revision (dropping a `delete` would make deleted text
+  live), so anything else stays an error.
+- **Caps:** `Revisions.MAX_REVISIONS` (10,000) per document, `MAX_AUTHOR` 255.
+- **Errors carry a `code`:** `revision_invalid`, `revision_id_invalid`,
+  `revision_id_duplicate`, `revision_author_invalid`, `revision_date_invalid`,
+  `revision_name_invalid`, `revision_from_invalid`,
+  `revision_combination_invalid`, `revision_text_empty`, `revision_range_broken`,
+  `revision_move_unpaired`, `revision_move_mismatch`, `revision_move_outside_body`, `revision_in_band`,
+  `revision_count_exceeded`.
+- **Reading:** ids come back as `r1`, `r2` ... in reading order (a paragraph's
+  before its runs'; a run's in the order insert, delete, moveFrom, moveTo,
+  format), so a document that uses those ids reads back as it was written and
+  writes the same bytes. A move keeps its file name when it is a valid one. What
+  cannot be kept is never dropped as text: a move without its pair, or whose
+  two texts differ, reads as a deletion and an insertion, an insertion nested in an insertion keeps the outer
+  one, an author with refused characters is cleaned (`Unknown` when nothing is
+  left), a bad date is dropped. Past the cap, and wherever the model has no slot
+  (row, cell, table, section and numbering changes, a paragraph mark's
+  formatting, a revision in a code block or the title), the revision is accepted,
+  as the default read accepts it. A deleted picture or page break is not made
+  live. All of it is counted in `unrepresented` as
+  `{where: "/blocks", kind: "tracked-change", count}`.
+- **Everything that has no notion of revisions sees them accepted:**
+  `toMarkdown()` leaves a deleted or moved-away run out; `describe()`
+  says `Tracked changes: N (...)` and counts words of the accepted text.
+  A paragraph, heading or list item whose MARK is deleted joins the one after
+  it (a paragraph, a heading or a list's first item; a list's last item joins
+  a paragraph after the list), and the joined paragraph has the FOLLOWING one's
+  properties, because only its mark survives (that follows the markup; it is
+  unverified: ECMA-376 says the content combines with the following paragraph,
+  not whose properties survive). With nothing to join it stays, or goes when nothing is left of
+  it; a list item with nested items keeps its place. The default read joins
+  them the same way.
+  Another renderer (fine-print, last-word-ui) does not
+  know `revision` yet and would draw a deleted run as text: accept first
+  (`Revisions.accepted(doc.blocks)`).
+- **Beside the other run features:** a run with a revision keeps its `bookmark`,
+  an internal `link: "#name"` stays an anchor, an inserted `field` stays a live
+  field, and a review comment on part of a revision does not split it. A
+  `field` cannot be deleted or moved away (`revision_combination_invalid`);
+  read back, a deleted field keeps its shown text as deleted text. A table of
+  contents lists a heading's accepted text.
+- **No timestamp is added.** `w:date` is written only when the model has a
+  `date`, and every `w:id` is numbered from 1 in the order written, so
+  `toBytes()` stays deterministic.
+- **.docx only.**
+
 ## Traps
 
 - **`write()` is Node only.** In the browser use `toBytes()`.

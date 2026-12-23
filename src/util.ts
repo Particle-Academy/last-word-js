@@ -22,6 +22,11 @@ export function phpRound(v: number): number {
   return v < 0 ? -Math.round(-v) : Math.round(v);
 }
 
+/** PHP's `round($v, 2)`, whose halves are judged on the decimal the double prints as; never -0. */
+export function phpRound2(v: number): number {
+  return phpRound(Number((v * 100).toPrecision(15))) / 100 + 0;
+}
+
 /** structuredClone with JSON fallback. */
 export function clone<T>(v: T): T {
   return typeof structuredClone === "function"

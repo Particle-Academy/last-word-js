@@ -3,11 +3,30 @@ import { Schema } from "./schema";
 import type { ValidationError } from "./types";
 import { Validator, hasFootnote, needsNewPage, validateChart } from "./validator";
 import { columnCount, fitColumns, isFiniteNumber, textTwips, textWidth } from "./columns";
-import { allRuns, foldCase, mapRuns } from "./run-walk";
+import { allRuns, foldCase, mapRuns, type RunWhere } from "./run-walk";
+import { plural } from "./anchor";
+import { Comments } from "./comments";
+import { Revisions } from "./revisions";
+import { Shapes } from "./shapes";
 import { chartLabel } from "../helpers/chart";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
+
+/** What a shape becomes, by where it cannot stay. */
+const SHAPE_REFUSED: Record<RunWhere, string> = {
+  textbox: "inside a text box with its text: text boxes do not nest",
+  band: "with its text: a header or footer cannot hold a shape",
+  footnote: "with its text: a footnote cannot hold a shape",
+  body: `with its text: a document holds at most ${Shapes.MAX_SHAPES} shapes`,
+};
+
+/** The block types each place that is not the body refuses, and the note a drop leaves. */
+const REFUSED_IN: Record<Exclude<RunWhere, "body">, { types: readonly string[]; message: (type: string) => string }> = {
+  band: { types: Schema.BAND_REFUSED_TYPES, message: (type) => `dropped a ${type} block: a header or footer cannot hold one` },
+  footnote: { types: Schema.FOOTNOTE_REFUSED_TYPES, message: (type) => `Dropped a ${type} block: a footnote cannot hold one.` },
+  textbox: { types: Shapes.TEXTBOX_REFUSED_TYPES, message: (type) => `dropped a ${type} block: a text box cannot hold one` },
+};
 
 /** A block's or item's runs, or the `text` an agent typed on it instead. */
 function runsOf(owner: Any): Any {
@@ -77,12 +96,20 @@ export class Repairer {
   /** Errors describing content the last `repair()` call had to drop. */
   notes: ValidationError[] = [];
 
-  /** 'body', 'band' or 'footnote': where a footnote run is being repaired, and so whether it may stay. */
-  private context: "body" | "band" | "footnote" = "body";
+  /** Where a block or run is being repaired, and so whether it may stay. */
+  private context: RunWhere = "body";
+
+  /** Shapes kept so far: past `Shapes.MAX_SHAPES` a shape becomes its text. */
+  private shapes = 0;
+
+  /** The blocks of footnotes met in the text box being repaired: they follow it. */
+  private boxSpill: Record<string, unknown>[] = [];
 
   repair(docInput: Any): Record<string, unknown> {
     this.notes = [];
     this.context = "body";
+    this.shapes = 0;
+    this.boxSpill = [];
     const doc: Any = isPlainObject(docInput) ? clone(docInput) : {};
 
     if (doc.title !== undefined && typeof doc.title !== "string") {
@@ -91,6 +118,8 @@ export class Repairer {
     let out: Any = doc;
     if ("meta" in doc) out = this.repairMeta(doc);
     out.blocks = this.repairBlocks(out.blocks ?? [], "/blocks");
+    out = Comments.repair(out, this.notes);
+    out = Revisions.repair(out, this.notes);
 
     // A `{blocks}` header or footer (PHP 0.14.0, last-word#6)
     // is repaired in the band's context, so a footnote in it is dropped with a
@@ -168,6 +197,7 @@ export class Repairer {
       let why: string | null = null;
       if (this.context === "band") why = "dropped a bookmark: a header or footer cannot hold one";
       else if (this.context === "footnote") why = "dropped a bookmark: a footnote cannot hold one";
+      else if (this.context === "textbox") why = "dropped a bookmark: a text box cannot hold one";
       else if (!Schema.isBookmarkName(name) || name.startsWith(Schema.BOOKMARK_RESERVED_PREFIX)) {
         why = "dropped a bookmark whose name is not a letter, then letters, digits or _, at most 40 characters (or is reserved)";
       }
@@ -423,6 +453,10 @@ export class Repairer {
     if (!Array.isArray(blocks)) return [];
     const out: Record<string, unknown>[] = [];
     blocks.forEach((block: Any, i: number) => {
+      if (isPlainObject(block) && block.type === "shape") {
+        out.push(...this.repairShape(block, `${path}/${i}`));
+        return;
+      }
       const repaired = this.repairBlock(block, `${path}/${i}`);
       if (repaired !== null) out.push(repaired);
     });
@@ -523,6 +557,54 @@ export class Repairer {
     }
 
     return block;
+  }
+
+  /**
+   * A shape or text box, and what follows it: its keys, then its blocks in the text box's
+   * context. Where the model holds no shape (a header, a footnote, another text box, past the
+   * cap) it becomes its blocks, and what a box is too small for follows it. Mirrors PHP
+   * `Repairer::repairShape()`.
+   */
+  private repairShape(block: Any, path: string): Record<string, unknown>[] {
+    const note = (at: string, message: string): void => void this.notes.push({ path: at, message });
+    const inside = `${path}/blocks`;
+    if (typeof block.blocks === "string") {
+      block.blocks = block.blocks === "" ? [] : [{ type: "paragraph", runs: [{ text: block.blocks }] }];
+      note(inside, "coerced a text box's text to a paragraph block");
+    } else if (isPlainObject(block.blocks)) {
+      block.blocks = Object.keys(block.blocks).length === 0 ? [] : [block.blocks];
+      if (block.blocks.length > 0) note(inside, "coerced a single block to a list of blocks");
+    } else if (block.blocks !== undefined && !Array.isArray(block.blocks)) {
+      delete block.blocks;
+      note(inside, "dropped text box blocks that are not a list");
+    }
+
+    if (this.context !== "body" || this.shapes >= Shapes.MAX_SHAPES) {
+      note(path, `replaced a shape ${SHAPE_REFUSED[this.context]}`);
+      return this.repairBlocks(Shapes.flatten(block.blocks), path);
+    }
+    this.shapes++;
+    Shapes.repairKeys(block, path, this.notes);
+    if (block.blocks === undefined) return [block];
+
+    this.context = "textbox";
+    this.boxSpill = [];
+    let inner: Record<string, unknown>[];
+    try {
+      inner = this.dropRefused(this.repairBlocks(block.blocks, inside), inside);
+    } finally {
+      this.context = "body";
+    }
+    if (Revisions.present({ blocks: inner })) {
+      inner = Revisions.accepted(inner);
+      note(inside, "accepted the tracked changes in a text box: it carries none");
+    }
+    const [kept, over] = Shapes.fit(inner);
+    if (over.length > 0) {
+      note(inside, `moved ${over.length} block${plural(over.length)} after the text box: it holds at most ${Shapes.MAX_BOX_BLOCKS} blocks and ${Shapes.MAX_BOX_TEXT} characters`);
+    }
+    block.blocks = kept;
+    return [block, ...over, ...this.boxSpill];
   }
 
   /**
@@ -627,6 +709,19 @@ export class Repairer {
       this.notes.push({ path: `${path}/text`, message: "Moved text typed on a footnote mark into a run of its own before it." });
     }
 
+    if (this.context === "textbox") {
+      // A text box holds no footnote: its text follows the box instead.
+      this.context = "body";
+      try {
+        for (const moved of this.repairFootnoteRun({ text: "", footnote: note }, path)) {
+          this.boxSpill.push(...(moved.footnote as Any).blocks);
+          this.notes.push({ path: `${path}/footnote`, message: "moved a footnote's text after the text box: a text box cannot hold a footnote" });
+        }
+      } finally {
+        this.context = "textbox";
+      }
+      return out;
+    }
     if (this.context !== "body") {
       this.notes.push({
         path: `${path}/footnote`,
@@ -669,16 +764,15 @@ export class Repairer {
     return out;
   }
 
-  /** A footnote's or a band's blocks without what it cannot hold, at any depth, each drop noted. */
+  /** A footnote's, a band's or a text box's blocks without what it cannot hold, at any depth, each drop noted. */
   private dropRefused(blocks: Record<string, unknown>[], path: string): Record<string, unknown>[] {
     const out: Record<string, unknown>[] = [];
     blocks.forEach((block: Any, i: number) => {
       const at = `${path}/${i}`;
       const type = block?.type;
-      const band = this.context === "band";
-      if (((band ? Schema.BAND_REFUSED_TYPES : Schema.FOOTNOTE_REFUSED_TYPES) as readonly string[]).includes(type)) {
-        const message = band ? `dropped a ${type} block: a header or footer cannot hold one` : `Dropped a ${type} block: a footnote cannot hold one.`;
-        this.notes.push({ path: at, message });
+      const { types, message } = REFUSED_IN[this.context as keyof typeof REFUSED_IN];
+      if (types.includes(type)) {
+        this.notes.push({ path: at, message: message(type) });
         return;
       }
       if (type === "quote" && Array.isArray(block.blocks)) {

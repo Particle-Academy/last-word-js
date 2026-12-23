@@ -16,7 +16,8 @@ export type BlockType =
   | "pageBreak"
   | "hr"
   | "toc"
-  | "columnBreak";
+  | "columnBreak"
+  | "shape";
 
 export type Align = "left" | "center" | "right" | "justify";
 export type VAlign = "top" | "center" | "bottom";
@@ -100,7 +101,63 @@ export interface Run {
    * the text instead.
    */
   field?: string;
+  /**
+   * The ids of the review comments this run is about (see `Doc.comments`). A comment's runs are
+   * consecutive in reading order; a run with `text: ""` marks a point. Body text only.
+   */
+  comments?: string[];
+  /** A Word tracked change on this run. Never in a header, a footer or a text box. */
+  revision?: Revision;
   [key: string]: unknown;
+}
+
+/** Who made a tracked change, and when. `author` is display text, never an identity. */
+export interface RevisionEntry {
+  /** A letter or digit, then up to 63 letters, digits, `_`, `.` or `-`. Runs that carry the same id are one revision. */
+  id: string;
+  author: string;
+  /** ISO 8601 date-time. Never filled in for you. */
+  date?: string;
+}
+
+/** A tracked change. A list item takes `insert` and `delete` only, a paragraph `format` too; a run any of them. */
+export interface Revision {
+  /** Typed with tracking on; on a paragraph, a new paragraph mark. */
+  insert?: RevisionEntry;
+  /** Deleted, its text still here; on a paragraph, the mark: accepting it joins the next one. */
+  delete?: RevisionEntry;
+  /** Moved away from here. `name` is the same on both ends, and so is the text. */
+  moveFrom?: RevisionEntry & { name: string };
+  /** Moved here. */
+  moveTo?: RevisionEntry & { name: string };
+  /** Formatting changed; `from` is what it was, {} for none. */
+  format?: RevisionEntry & { from: Record<string, unknown> };
+}
+
+/** How many revisions a file holds, by kind. */
+export interface TrackedChangeCounts {
+  insertions: number;
+  deletions: number;
+  moves: number;
+  formatChanges: number;
+}
+
+/**
+ * One review comment. `author` and `initials` are display text a file or a person chose,
+ * never an identity.
+ */
+export interface DocComment {
+  /** A letter or digit, then up to 63 letters, digits, `_`, `.` or `-`; unique in the document. */
+  id: string;
+  author: string;
+  initials?: string;
+  /** ISO 8601 date-time, e.g. `2026-11-21T09:30:00Z`. Never filled in for you. */
+  date?: string;
+  text: string;
+  /** The id of the first comment of the thread this one answers. */
+  replyTo?: string;
+  /** Resolved. */
+  done?: boolean;
 }
 
 /**
@@ -131,6 +188,8 @@ export interface ParagraphProps {
 
 export interface ListItem extends ParagraphProps {
   runs: Run[];
+  /** A tracked change of the item's paragraph mark: `insert` or `delete`. */
+  revision?: Pick<Revision, "insert" | "delete">;
   children?: ListItem[];
   [key: string]: unknown;
 }
@@ -139,11 +198,15 @@ export interface HeadingBlock extends ParagraphProps {
   type: "heading";
   level: 1 | 2 | 3 | 4 | 5 | 6;
   runs: Run[];
+  /** A tracked change of the paragraph mark, or of the paragraph's formatting. */
+  revision?: Pick<Revision, "insert" | "delete" | "format">;
 }
 
 export interface ParagraphBlock extends ParagraphProps {
   type: "paragraph";
   runs: Run[];
+  /** A tracked change of the paragraph mark, or of the paragraph's formatting. */
+  revision?: Pick<Revision, "insert" | "delete" | "format">;
 }
 
 export interface ListBlock {
@@ -305,11 +368,64 @@ export interface TocBlock {
   levels?: number;
 }
 
+/** An outline round a shape, or the line itself. Absent, 0.75pt solid black. */
+export interface ShapeOutline {
+  color?: string;
+  /** Points, above 0 and at most 100. */
+  width?: number;
+  /** `none` removes the outline. */
+  style?: "solid" | "dashed" | "dotted" | "none";
+  headEnd?: "none" | "triangle" | "stealth" | "diamond" | "oval" | "arrow";
+  tailEnd?: "none" | "triangle" | "stealth" | "diamond" | "oval" | "arrow";
+}
+
+/** One axis of a floating drawing's position: an `offset` in points, or an `align`, never both. */
+export interface AnchorPosition {
+  relativeTo?: string;
+  offset?: number;
+  align?: string;
+}
+
+/** Where a floating drawing sits and how text flows round it (`wp:anchor`). */
+export interface DrawingAnchor {
+  /** From the `page`, `margin`, `column` (the default) or `character`; aligned left, center, right, inside or outside. */
+  horizontal?: AnchorPosition;
+  /** From the `page`, `margin`, `paragraph` (the default) or `line`; aligned top, center, bottom, inside or outside, but never to a paragraph. */
+  vertical?: AnchorPosition;
+  /** `square` by default. */
+  wrap?: "square" | "tight" | "through" | "topAndBottom" | "behind" | "inFront";
+  /** True by default. */
+  allowOverlap?: boolean;
+}
+
+/** A shape, or a text box when it has `blocks`. Body only, and never inside another text box. */
+export interface ShapeBlock {
+  type: "shape";
+  /** A preset geometry, `rect` by default: see `Shapes.GEOMETRIES`. */
+  geometry?: string;
+  /** Px at 96 dpi, at most 2112. Only a line may be 0 across. */
+  widthPx: number;
+  heightPx: number;
+  /** #RRGGBB; absent, no fill. */
+  fill?: string;
+  outline?: ShapeOutline;
+  flipH?: boolean;
+  flipV?: boolean;
+  /** Absent, the shape is inline. */
+  anchor?: DrawingAnchor;
+  /** Where a text box's text sits: `top` by default. */
+  verticalAlign?: "top" | "middle" | "bottom";
+  alt?: string;
+  /** The text box's content: the body's blocks less chart, pageBreak, toc, columnBreak and shape. */
+  blocks?: Block[];
+}
+
 export interface HrBlock {
   type: "hr";
 }
 
 export type Block =
+  | ShapeBlock
   | HeadingBlock
   | ParagraphBlock
   | ListBlock
@@ -438,7 +554,11 @@ export interface Doc {
   meta?: DocMeta;
   /** Set by `read()` only; ignored on write. */
   unrepresented?: UnrepresentedNote[];
+  /** Set by `read()` only, and only when the file holds tracked changes; ignored on write. */
+  trackedChanges?: { present: true } & TrackedChangeCounts;
   blocks: Block[];
+  /** Review comments, anchored by the runs whose `comments` name them. */
+  comments?: DocComment[];
   page?: Page;
   /** Font every run inherits unless it names its own. */
   defaultFont?: string;

@@ -1,5 +1,5 @@
-export { Agent, VERSION, convertTemplate, type WriteOptions } from "./agent";
-export { SchemaException, UnsupportedFormatException, TemplateException, ArchiveRefused, OfficeTemplateRefused, ImageRefused } from "./exceptions";
+export { Agent, VERSION, convertTemplate, type ReadOptions, type WriteOptions } from "./agent";
+export { SchemaException, UnsupportedFormatException, TemplateException, ArchiveRefused, OfficeTemplateRefused, ImageRefused, TrackedChangesRefused } from "./exceptions";
 export { NamedImages, IMAGE_PREFIX, DEFAULT_IMAGE_LIMITS, type NamedImage, type ImageLimits, type ImageOptions } from "./writer/named-images";
 export type { SourceKind } from "./zip/office-template";
 export type { ArchiveLimits } from "./zip/source-archive";
@@ -9,6 +9,10 @@ export * from "./schema/types";
 export { Validator } from "./schema/validator";
 export { Repairer } from "./schema/repairer";
 export { Schema } from "./schema/schema";
+export { Shapes } from "./schema/shapes";
+export { Anchor } from "./schema/anchor";
+export { Comments } from "./schema/comments";
+export { Revisions } from "./schema/revisions";
 export { DocxWriter, resolveImageSize, EMU_PER_PX, MAX_WIDTH_PX } from "./writer/docx-writer";
 export { DocxReader, mergeRuns } from "./reader/docx-reader";
 export { DocReader } from "./reader/doc-reader";

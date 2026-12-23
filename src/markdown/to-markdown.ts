@@ -8,6 +8,7 @@
  */
 
 import type { Block, Doc, ListItem, Run } from "../schema/types";
+import { Revisions } from "../schema/revisions";
 import { chartNum, chartSpec } from "../helpers/chart";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -15,7 +16,8 @@ type Any = any;
 
 export function toMarkdown(doc: Doc): string {
   const chunks: string[] = [];
-  for (const block of doc.blocks ?? []) {
+  // GFM has no tracked changes: accepted, so deleted text is never live text.
+  for (const block of Revisions.accepted(doc.blocks ?? [])) {
     const md = blockToMarkdown(block as Any);
     if (md !== null) chunks.push(md);
   }
@@ -52,6 +54,11 @@ function blockToMarkdown(block: Any): string | null {
     }
     case "chart":
       return chartToMarkdown(block);
+    case "shape": {
+      // A text box's words; the shape itself has no GFM equivalent.
+      const inner = (Array.isArray(block.blocks) ? block.blocks : []).map((b: Any) => blockToMarkdown(b)).filter(Boolean);
+      return inner.length === 0 ? null : inner.join("\n\n");
+    }
     case "hr":
       return "---";
     case "pageBreak":

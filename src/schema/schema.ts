@@ -56,6 +56,7 @@ export const Schema = {
     "hr",
     "toc",
     "columnBreak",
+    "shape",
   ] as const,
   ALIGNMENTS: ["left", "center", "right", "justify"] as const,
   BORDER_STYLES: ["single", "double", "dashed", "dotted", "none"] as const,
@@ -79,14 +80,14 @@ export const Schema = {
    * a footnote is refused too (Word has no such thing), and so is a footnote in
    * a header or footer, which Word cannot hold.
    */
-  FOOTNOTE_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak"] as const,
+  FOOTNOTE_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak", "shape"] as const,
 
   /**
    * Block types a `{blocks}` header or footer refuses, at any depth (PHP
    * `Schema::BAND_REFUSED_TYPES`): a chart's parts are wired to the body, and a
    * page break means nothing in a running header.
    */
-  BAND_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak"] as const,
+  BAND_REFUSED_TYPES: ["chart", "pageBreak", "portable", "toc", "columnBreak", "shape"] as const,
 
   /**
    * A bookmark name (a run's `bookmark`, and what follows `#` in an internal link): Word's

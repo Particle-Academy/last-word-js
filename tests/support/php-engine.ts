@@ -54,7 +54,7 @@ export function normal(value: Any): Any {
 export function errorsOf(errors: Any[], only?: RegExp): Any[] {
   return errors
     // A message may name another place in the document, in each engine's own path form.
-    .map((e) => ({ ...e, path: pointer(e.path), message: String(e.message).replace(/\b(?:blocks|page)(?:\[\d+\]|\.[a-zA-Z]+)+/g, pointer) }))
+    .map((e) => ({ ...e, path: pointer(e.path), message: String(e.message).replace(/\b(?:blocks|page|comments|revisions)(?:\[\d+\]|\.[a-zA-Z]+)+/g, pointer) }))
     .filter((e) => e.code !== undefined || (only !== undefined && only.test(e.path)));
 }
 
