@@ -31,6 +31,14 @@ Tests are vitest, under `tests/`, with fixtures in `tests/fixtures` and
 - **The JSON Schema is PHP's.** `src/schema/document-schema.json` is generated:
   `php scripts/php-diff.php --json-schema > src/schema/document-schema.json`. A
   test in `tests/schema.test.ts` compares it with the PHP package.
+- **A vertical tab or a form feed in text.** XML holds neither. Both engines
+  write one between two words of a run as a space, and leave it out at either end
+  of a run, so `"one\v"` and `"two"` in two runs are written `one` and `two`. In
+  a review comment's text, `Comments.cleanText()` here makes it a space between
+  two words too; PHP's removes it. The difference is deliberate.
+- **Pictures are long strings that may be much alike.** Look one up with
+  `ByText` (`src/helpers/by-text.ts`), not a `Map` or a `Set`, and do nothing
+  for each use that reads the whole of it: `tests/pictures-once.test.ts`.
 
 ## Changelog
 

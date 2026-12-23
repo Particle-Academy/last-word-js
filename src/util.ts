@@ -1,6 +1,9 @@
 /** Shared helpers mirroring PHP loose semantics. */
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Any = any;
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function isPlainObject(value: unknown): value is Record<string, any> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -41,9 +44,25 @@ export function asText(v: unknown): string {
   }
 }
 
-/** structuredClone with JSON fallback. */
-export function clone<T>(v: T): T {
-  return typeof structuredClone === "function"
-    ? structuredClone(v)
-    : (JSON.parse(JSON.stringify(v)) as T);
+/** A deep copy that shares its strings with the original: structuredClone() copies one for each place it is in. */
+export function clone<T>(v: T, copies = new Map<unknown, unknown>()): T {
+  if (typeof v !== "object" || v === null) {
+    if (typeof v === "function" || typeof v === "symbol") structuredClone(v); // throws, as for any value that is no data
+    return v;
+  }
+  const known = copies.get(v);
+  if (known !== undefined) return known as T;
+  // A Date, a Map or the like, which no document holds.
+  if (!Array.isArray(v) && ![Object.prototype, null].includes(Object.getPrototypeOf(v))) return structuredClone(v);
+  const out: Any = Array.isArray(v) ? [] : {};
+  copies.set(v, out);
+  if (Array.isArray(v)) for (const one of v) out.push(clone(one, copies));
+  else for (const key of Object.keys(v)) put(out, key, clone((v as Any)[key], copies));
+  return out;
+}
+
+/** Set a key as data: `__proto__` too, which a plain assignment would take for the prototype. */
+function put(out: Any, key: string, value: unknown): void {
+  if (key === "__proto__") Object.defineProperty(out, key, { value, enumerable: true, configurable: true, writable: true });
+  else out[key] = value;
 }

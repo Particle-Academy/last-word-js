@@ -10,6 +10,7 @@
  */
 
 import { base64Encode } from "../helpers/image-size";
+import { ByText } from "../helpers/by-text";
 import type { Block, Doc, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
@@ -260,7 +261,7 @@ export class DocxReader {
 
   /** Bytes of the distinct images taken into header/footer blocks so far, against the media total cap, and a number for each. */
   private bandMediaBytes = 0;
-  private bandImages = new Map<string, number>();
+  private bandImages = new ByText<number>();
 
   /** A band part once read, by part: what it holds, null when that is nothing or it could not be read, and what it could not keep. */
   private bandCache = new Map<string, { band: Record<string, unknown> | null; notes: UnrepresentedNote[]; told: Set<string> }>();
@@ -293,6 +294,8 @@ export class DocxReader {
 
   /** A media part as its data URL, by part: a picture shown often is one string. */
   private imageUrls = new Map<string, string>();
+  /** Each distinct one of them: parts that hold the same picture share its string. */
+  private pictures = new ByText<string>();
 
   /** What sections, footnote marks and drawings have taken of content the file holds once. */
   private repeats = new Repeats();
@@ -348,11 +351,12 @@ export class DocxReader {
     this.repeats = new Repeats(this.options.maxRepeatedBytes);
     this.charts = new Map();
     this.imageUrls = new Map();
+    this.pictures = new ByText();
     this.tocCount = 0;
     this.tocScans = 0;
     this.inBand = false;
     this.bandMediaBytes = 0;
-    this.bandImages = new Map();
+    this.bandImages = new ByText();
     this.bandCache = new Map();
     this.bandContents = new Map();
     this.bandIds = new WeakMap();
@@ -1972,12 +1976,17 @@ export class DocxReader {
     }
     const mime = ext === "png" ? "image/png" : ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : "image/png";
     let src = this.imageUrls.get(partName);
-    if (src === undefined) this.imageUrls.set(partName, (src = `data:${mime};base64,${base64Encode(media)}`));
-    if (this.inBand && !this.bandImages.has(src)) {
+    if (src === undefined) {
+      const url = `data:${mime};base64,${base64Encode(media)}`;
+      src = this.pictures.get(url);
+      if (src === undefined) this.pictures.add(url, (src = url));
+      this.imageUrls.set(partName, src);
+    }
+    if (this.inBand && this.bandImages.get(src) === undefined) {
       // Each distinct image once, however often it is shown, as validation counts them.
       if (this.bandMediaBytes + media.length > MEDIA_TOTAL_LIMIT) return [];
       this.bandMediaBytes += media.length;
-      this.bandImages.set(src, this.bandImages.size);
+      this.bandImages.add(src, this.bandImages.size);
     }
 
     const block: Any = { type: "image", src };

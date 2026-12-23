@@ -12,7 +12,8 @@ import { Revisions } from "../schema/revisions";
 import { innerTwips, shapeDrawing } from "./shape-xml";
 import { DocxTemplate } from "./docx-template";
 import { TEMPLATE_MEDIA, type TemplatePage, type TemplatePart, type TemplateSection } from "./template-section";
-import { base64Encode, parseDataUrl, sniffImageSize } from "../helpers/image-size";
+import { base64Encode, parseDataUrl, sniffImageSize, type ImageSize } from "../helpers/image-size";
+import { ByText } from "../helpers/by-text";
 import type { Block, Doc, FieldToken, ListItem, Run } from "../schema/types";
 import { Schema, type Stretch } from "../schema/schema";
 import { allRuns, foldCase } from "../schema/run-walk";
@@ -106,6 +107,8 @@ interface MediaFile {
   name: string; // e.g. image1.png
   bytes: Uint8Array;
   ext: string;
+  /** Its size in pixels by its own header, measured once. */
+  size: ImageSize | null;
 }
 
 interface Rel {
@@ -510,7 +513,7 @@ export class DocxWriter {
   /** Each distinct picture once, however many drawings show it; how many pictures were drawn; and each one's file, by its `src` and by its bytes. */
   private media: MediaFile[] = [];
   private pictures = 0;
-  private mediaOf = new Map<string, MediaFile>();
+  private mediaOf = new ByText<MediaFile>();
   private drawingId = 0;
   private drawingIdOffset = 0;
   /** Chart parts queued for the archive, in chart order (chart N is index N-1). */
@@ -976,7 +979,7 @@ export class DocxWriter {
     this.hyperlinkIds = new Map();
     this.media = [];
     this.pictures = 0;
-    this.mediaOf = new Map();
+    this.mediaOf = new ByText();
     // Drawing ids are unique across the package, the template's letterhead parts
     // included, so ours start above the largest it uses.
     this.drawingId = 0;
@@ -1755,7 +1758,7 @@ export class DocxWriter {
     const rid = this.nextRelId();
     this.rels.push({ id: rid, type: REL_IMAGE, target: `media/${file.name}`, external: false });
 
-    const { width, height } = resolveImageSize(block, file.bytes);
+    const { width, height } = placedSize(block, file.size);
     const cx = Math.max(1, whole(width * EMU_PER_PX));
     const cy = Math.max(1, whole(height * EMU_PER_PX));
 
@@ -1792,11 +1795,11 @@ export class DocxWriter {
     const key = `${ext}|${base64Encode(decoded.bytes)}`;
     let file = this.mediaOf.get(key);
     if (file === undefined) {
-      file = { name: `image${this.pictures + 1}.${ext}`, bytes: decoded.bytes, ext };
+      file = { name: `image${this.pictures + 1}.${ext}`, bytes: decoded.bytes, ext, size: sniffImageSize(decoded.bytes) };
       this.media.push(file);
-      this.mediaOf.set(key, file);
+      this.mediaOf.add(key, file);
     }
-    this.mediaOf.set(src, file);
+    this.mediaOf.add(src, file);
     return file;
   }
 
@@ -2252,7 +2255,10 @@ export function resolveImageSize(
   block: { widthPx?: number; heightPx?: number },
   bytes: Uint8Array,
 ): { width: number; height: number } {
-  const intrinsic = sniffImageSize(bytes);
+  return placedSize(block, sniffImageSize(bytes));
+}
+
+function placedSize(block: { widthPx?: number; heightPx?: number }, intrinsic: ImageSize | null): { width: number; height: number } {
   let width = typeof block.widthPx === "number" && block.widthPx > 0 ? block.widthPx : undefined;
   let height = typeof block.heightPx === "number" && block.heightPx > 0 ? block.heightPx : undefined;
 

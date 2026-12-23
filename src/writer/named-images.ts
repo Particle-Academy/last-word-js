@@ -62,6 +62,8 @@ type Registered = {
   widthPx?: number;
   heightPx?: number;
   alt?: string;
+  /** Its data URL once a block has named it: every block that does has the one string. */
+  url?: string;
 };
 
 const IMAGE_KEYS = ["data", "widthPx", "heightPx", "alt"];
@@ -224,7 +226,8 @@ export class NamedImages {
           NamedImages.unknownError(`${path}/src`, name, this.names()),
         ]);
       }
-      const out: Any = { ...o, src: `data:image/${image.type};base64,${base64Encode(image.bytes)}` };
+      image.url ??= `data:image/${image.type};base64,${base64Encode(image.bytes)}`;
+      const out: Any = { ...o, src: image.url };
       if (!has(o, "widthPx") && !has(o, "heightPx")) {
         if (image.widthPx !== undefined) out.widthPx = image.widthPx;
         if (image.heightPx !== undefined) out.heightPx = image.heightPx;

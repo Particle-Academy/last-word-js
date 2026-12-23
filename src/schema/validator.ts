@@ -10,6 +10,7 @@ import { BORDER_STYLES, BOX_EDGES, HEX, TABLE_EDGES, checkBoolean, checkBorders,
 import { Shapes } from "./shapes";
 import { nestingErrors } from "./nesting";
 import { base64Encode } from "../helpers/image-size";
+import { ByText } from "../helpers/by-text";
 import { IMAGE_PREFIX, NamedImages } from "../writer/named-images";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -203,9 +204,9 @@ export class Validator {
 
   /** Bytes of the distinct band images so far, across the document's page and every break's: the limit is the document's. */
   private bandMedia = 0;
-  private bandImages = new Set<string>();
+  private bandImages = new ByText<true>();
   /** What is wrong with each band image, by `src`, judged once: null for nothing. */
-  private bandImageErrors = new Map<string, string | null>();
+  private bandImageErrors = new ByText<string | null>();
 
   /**
    * `imageNames`: the images the host registered (CC-fancy-0039). An image `src` of
@@ -217,8 +218,8 @@ export class Validator {
   validate(doc: Any): ValidationError[] {
     this.context = "body";
     this.bandMedia = 0;
-    this.bandImages = new Set();
-    this.bandImageErrors = new Map();
+    this.bandImages = new ByText();
+    this.bandImageErrors = new ByText();
     this.columnsAt = new Map();
     const errors: ValidationError[] = [];
     if (!isPlainObject(doc)) {
@@ -587,12 +588,14 @@ export class Validator {
         error = `A header or footer image is over ${BAND_MEDIA_LIMIT} bytes.`;
       } else {
         const image = base64Encode(bytes); // the bytes, whatever spelling the data URL has
-        if (!this.bandImages.has(image)) this.bandMedia += bytes.length;
-        this.bandImages.add(image);
+        if (this.bandImages.get(image) === undefined) {
+          this.bandImages.add(image, true);
+          this.bandMedia += bytes.length;
+        }
         if (this.bandMedia > BAND_MEDIA_TOTAL_LIMIT) error = `Header and footer images together are over ${BAND_MEDIA_TOTAL_LIMIT} bytes.`;
       }
     }
-    this.bandImageErrors.set(src, error);
+    this.bandImageErrors.add(src, error);
     return error;
   }
 
