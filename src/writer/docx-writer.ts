@@ -294,6 +294,30 @@ export function pageGeometry(page: Any): PageGeometry {
   };
 }
 
+/** Word's largest page-border `w:space`, in points (ECMA-376 17.6.10). */
+const PAGE_BORDER_MAX_SPACE = 31;
+
+/**
+ * `page.border` as `w:pgBorders`. An inset Word can measure from the page edge (up to 31
+ * points) is; a deeper one is measured from the text, as the margin less the inset and
+ * width. A double is two rules of a third each with a third between, Word's double at
+ * w:sz = width / 3. Mirrors PHP `pageBordersXml()`.
+ */
+function pageBordersXml(doc: unknown, page: PageGeometry): string {
+  const frame = Schema.pageFrame(doc);
+  if (frame === null) return "";
+  const rule = frame.style === "double" ? frame.width / 3 : frame.width;
+  const sz = Math.max(2, Math.min(96, Math.round(rule * 8)));
+  const fromPage = frame.inset <= PAGE_BORDER_MAX_SPACE;
+  let edges = "";
+  for (const edge of BOX_EDGES) {
+    const raw = fromPage ? frame.inset : page[edge] / 20 - frame.inset - frame.width;
+    const space = Math.max(0, Math.min(PAGE_BORDER_MAX_SPACE, Math.round(raw)));
+    edges += `<w:${edge} w:val="${frame.style}" w:sz="${sz}" w:space="${space}" w:color="${normalizeHex(frame.color)}"/>`;
+  }
+  return `<w:pgBorders w:offsetFrom="${fromPage ? "page" : "text"}">${edges}</w:pgBorders>`;
+}
+
 interface Slot {
   cell: Any;
   span: number;
@@ -430,6 +454,9 @@ export class DocxWriter {
 
   /** `w:evenAndOddHeaders` (settings): the document has an even-page band of its own. */
   private evenAndOdd = false;
+
+  /** The page colour (RRGGBB), which Word shows only with `w:displayBackgroundShape` in settings. */
+  private background: string | null = null;
 
   /** The cached result an AUTHOR field gets: `meta.author`, or "". */
   private fieldAuthor = "";
@@ -735,7 +762,7 @@ export class DocxWriter {
 
   /** settings.xml is written only when something needs it: even/odd headers, or footnotes. */
   private hasSettings(): boolean {
-    return this.evenAndOdd || this.footnotes.length > 0;
+    return this.background !== null || this.evenAndOdd || this.footnotes.length > 0;
   }
 
   /**
@@ -795,7 +822,7 @@ export class DocxWriter {
       const page = geometry[k]!;
       this.contentWidth = page.w - page.left - page.right;
       const rendered = this.renderBlocks(stretch.blocks as Block[], {});
-      const sectPr = this.sectPr(page, sections[k]!.references, sections[k]!.titlePg);
+      const sectPr = this.sectPr(page, sections[k]!.references, sections[k]!.titlePg, pageBordersXml(stretch.doc, page));
       if (k < last) {
         body += `${rendered}<w:p><w:pPr>${SECTION_PARAGRAPH}${sectPr}</w:pPr></w:p>`;
       } else {
@@ -812,9 +839,11 @@ export class DocxWriter {
       const entry = this.bands.find((b) => b.name === job.name);
       if (entry !== undefined) entry.xml = xml;
     }
+    this.background = hex(isPlainObject(doc.page) ? (doc.page as Any).background : null);
     const documentXml =
       Xml.declaration() +
       `<w:document xmlns:w="${NS_W}" xmlns:r="${NS_R}" xmlns:wp="${NS_WP}" xmlns:a="${NS_A}" xmlns:pic="${NS_PIC}">` +
+      (this.background !== null ? `<w:background w:color="${this.background}"/>` : "") +
       `<w:body>${body}</w:body></w:document>`;
 
     const files: ZipFile[] = [
@@ -1160,6 +1189,7 @@ export class DocxWriter {
     return (
       Xml.declaration() +
       `<w:settings xmlns:w="${NS_W}">` +
+      (this.background !== null ? `<w:displayBackgroundShape/>` : "") +
       (this.evenAndOdd ? `<w:evenAndOddHeaders/>` : "") +
       (this.footnotes.length > 0 ? `<w:footnotePr><w:footnote w:id="-1"/><w:footnote w:id="0"/></w:footnotePr>` : "") +
       `</w:settings>`
@@ -1422,7 +1452,7 @@ export class DocxWriter {
 
   // ── Parts ─────────────────────────────────────────────────────────────────
 
-  private sectPr(page: PageGeometry, references: string, titlePg: boolean): string {
+  private sectPr(page: PageGeometry, references: string, titlePg: boolean, borders: string): string {
     const orient = page.orientation === "landscape" ? ` w:orient="landscape"` : "";
     // References FIRST: the schema orders them before w:pgSz. CT_SectPr is a
     // sequence, and w:titlePg comes after w:pgMar.
@@ -1430,6 +1460,7 @@ export class DocxWriter {
       `<w:sectPr>${references}<w:pgSz w:w="${page.w}" w:h="${page.h}"${orient}/>` +
       `<w:pgMar w:top="${page.top}" w:right="${page.right}" w:bottom="${page.bottom}" w:left="${page.left}"` +
       ` w:header="${page.header}" w:footer="${page.footer}" w:gutter="0"/>` +
+      borders +
       (titlePg ? `<w:titlePg/>` : "") +
       `</w:sectPr>`
     );

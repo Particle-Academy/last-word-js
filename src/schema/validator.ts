@@ -284,6 +284,9 @@ export class Validator {
    */
   private context: "body" | "footnote" | "band" = "body";
 
+  /** The page each break's stretch sees, by the break's index. */
+  private views = new Map<number, Any>();
+
   /** Band image bytes so far, across the document's page and every break's: the limit is the document's. */
   private bandMedia = 0;
 
@@ -301,6 +304,8 @@ export class Validator {
     if (!isPlainObject(doc)) {
       return [err("/", "Doc must be a JSON object with a `blocks` array.")];
     }
+
+    this.views = new Map(Schema.stretches(doc).flatMap((s) => (s.break === null ? [] : [[s.break, s.doc.page as Any] as const])));
 
     if (doc.sections !== undefined) {
       errors.push(err("/sections", "there is no sections key; use pageBreak.page"));
@@ -337,7 +342,7 @@ export class Validator {
       if (!isPlainObject(doc.page)) {
         errors.push(err("/page", "Doc `page` must be an object (`{ size?, orientation?, margins? }`)."));
       } else {
-        errors.push(...this.validatePage(doc.page, "/page"));
+        errors.push(...this.validatePage(doc.page, doc.page, "/page"));
       }
     }
 
@@ -354,8 +359,45 @@ export class Validator {
     return errors;
   }
 
-  /** A page object, wherever it sits: the document's or a break's. */
-  private validatePage(page: Any, at: string): ValidationError[] {
+  /**
+   * `page.background` and `page.border`, checked against the page as that stretch sees it
+   * (`view`), which is what a frame has to fit. Messages are PHP's.
+   */
+  private validatePageDecoration(page: Any, view: Any, at: string): ValidationError[] {
+    const errors: ValidationError[] = [];
+    const hexOf = (value: Any, path: string, label: string): void => {
+      if (value !== undefined && value !== null && (typeof value !== "string" || !HEX.test(value))) errors.push(err(path, `${label} must be a #RRGGBB hex string`));
+    };
+    const number = (value: Any, path: string, label: string, positive: boolean): void => {
+      if (value === undefined || value === null) return;
+      if (!isNum(value)) errors.push(err(path, `${label} must be a number of points`));
+      else if (positive && value <= 0) errors.push(err(path, `${label} must be greater than zero`));
+      else if (!positive && value < 0) errors.push(err(path, `${label} must not be negative`));
+      else if (Math.abs(value) > 10000) errors.push(err(path, `${label} is out of range`));
+    };
+    hexOf(page.background, `${at}/background`, "page background");
+    const border = page.border;
+    if (border === undefined || border === null) return errors;
+    if (!isPlainObject(border) && !(Array.isArray(border) && border.length === 0)) {
+      return [...errors, err(`${at}/border`, "page border must be an object ({style?, width?, color?, inset?})")];
+    }
+    const before = errors.length;
+    const b = border as Any;
+    if (b.style !== undefined && b.style !== null && !BORDER_STYLES.includes(b.style)) {
+      errors.push(err(`${at}/border/style`, `page border style must be one of: ${BORDER_STYLES.join(", ")}`));
+    }
+    number(b.width, `${at}/border/width`, "page border width", true);
+    hexOf(b.color, `${at}/border/color`, "page border color");
+    number(b.inset, `${at}/border/inset`, "page border inset", false);
+    const frame = Schema.pageFrame({ page: view });
+    if (errors.length === before && frame !== null && 2 * (frame.inset + frame.width) >= Math.min(...Schema.pageSize({ page: view }))) {
+      errors.push(err(`${at}/border`, "page border inset + width must leave room inside the frame on both axes"));
+    }
+    return errors;
+  }
+
+  /** A page object, wherever it sits: the document's or a break's. `view` is that stretch's whole page. */
+  private validatePage(page: Any, view: Any, at: string): ValidationError[] {
     const errors: ValidationError[] = [];
     errors.push(...checkEnum(page.size, `${at}/size`, "Page `size`", ["letter", "legal", "a4"]));
     errors.push(...checkEnum(page.orientation, `${at}/orientation`, "Page `orientation`", ["portrait", "landscape"]));
@@ -397,6 +439,7 @@ export class Validator {
         errors.push(err(`${at}/${kind}/color`, `Page \`${kind}.color\` must be #RRGGBB.`));
       }
     }
+    errors.push(...this.validatePageDecoration(page, view, at));
     return errors;
   }
 
@@ -505,7 +548,8 @@ export class Validator {
     if ((page as Any).background !== undefined) {
       errors.push(err(`${path}/page/background`, "a document has one page colour: set background on the top-level page, not on a break"));
     }
-    errors.push(...this.validatePage(page, `${path}/page`));
+    const { background: _refused, ...rest } = page as Any;
+    errors.push(...this.validatePage(rest, this.views.get(Number(path.slice("/blocks/".length))) ?? rest, `${path}/page`));
     return errors;
   }
 

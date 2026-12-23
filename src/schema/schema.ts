@@ -114,6 +114,38 @@ export const Schema = {
   PAGE_MARGIN_DEFAULT: 72,
   PAGE_BAND_DISTANCE_DEFAULT: 36,
 
+  /** Portrait page sizes in points. */
+  PAGE_POINTS: { letter: [612, 792], legal: [612, 1008], a4: [595.28, 841.89] } as Record<string, [number, number]>,
+
+  /** How far a page frame sits from the page edge when `page.border.inset` does not say. */
+  PAGE_FRAME_INSET: 24,
+
+  /** The document's page size in points, orientation applied. Mirrors PHP `Schema::pageSize()`. */
+  pageSize(doc: unknown): [number, number] {
+    const page = isPlainObject(doc) && isPlainObject((doc as Record<string, unknown>).page) ? ((doc as Record<string, unknown>).page as Record<string, unknown>) : {};
+    const [w, h] = this.PAGE_POINTS[typeof page.size === "string" ? page.size.toLowerCase() : "letter"] ?? this.PAGE_POINTS.letter!;
+    return page.orientation === "landscape" ? [h, w] : [w, h];
+  },
+
+  /**
+   * The page frame with its defaults filled in, or null when there is none (absent, or
+   * style "none"). A value that would not validate falls back to its default. Mirrors
+   * PHP `Schema::pageFrame()`.
+   */
+  pageFrame(doc: unknown): { style: string; width: number; color: string; inset: number } | null {
+    const page = isPlainObject(doc) ? (doc as Record<string, unknown>).page : null;
+    const b = isPlainObject(page) ? (page as Record<string, unknown>).border : null;
+    if (!isPlainObject(b) && !(Array.isArray(b) && b.length === 0)) return null;
+    const { style, width, color, inset } = b as Record<string, unknown>;
+    if (style === "none") return null;
+    return {
+      style: typeof style === "string" && (this.BORDER_STYLES as readonly string[]).includes(style) ? style : "single",
+      width: isFiniteNumber(width) && width > 0 ? width : 0.5,
+      color: typeof color === "string" && /^#[0-9A-Fa-f]{6}$/.test(color) ? color : "#000000",
+      inset: isFiniteNumber(inset) && inset >= 0 ? inset : this.PAGE_FRAME_INSET,
+    };
+  },
+
   /**
    * The page's running bands, in the order the schema lists them and read()
    * returns them (PHP 0.16.0). `header` / `footer` are every page; with a

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`page.background` and `page.border`: a page colour and a frame around the page.** `background` is a hex colour behind every page; `border` is `{width, style, color, offset}`, as PHP and Python have had it. Both are read back, a `pageBreak.page` may carry a `border` of its own (`{"style": "none"}` removes it), and the validation codes and messages are PHP's. **Consumer action:** none.
+
+### Security
+
+- **Attributes are scanned in one pass.** The patterns both XML parsers used to find `name="value"` retried a long run without a `=` from every character, so one start tag of a few hundred kilobytes in an uploaded file could hold a process for minutes. **Consumer action:** none.
+
+### Fixed
+
+- **Element nesting past 257 levels is refused in every part of a `.docx`**, as PHP and Python refuse it, and as the ODT parser here already did: a part nested 258 deep is treated as malformed instead of being walked. **Consumer action:** none; no Word file nests that deep.
+
 ## [0.18.0] - 2026-12-22
 
 ### Added

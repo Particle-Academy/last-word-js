@@ -312,6 +312,21 @@ export interface PageBand {
   blocks?: Block[];
 }
 
+/**
+ * A frame round every page, drawn over the margin: `inset` points from the page edge to
+ * its outside, `width` points across. `Schema.pageFrame()` fills the defaults in.
+ */
+export interface PageFrame {
+  /** `none` is no frame; `single` by default. */
+  style?: BorderStyle;
+  /** Points across the whole frame (a double is three equal parts); 0.5 by default. */
+  width?: number;
+  /** #RRGGBB; #000000 by default. */
+  color?: string;
+  /** Points from the page edge; 24 by default. */
+  inset?: number;
+}
+
 /** Section geometry. Margins are POINTS. */
 export interface Page {
   size?: PageSize;
@@ -326,6 +341,10 @@ export interface Page {
   /** Even pages (Word's "Different odd and even pages"). */
   evenHeader?: PageBand;
   evenFooter?: PageBand;
+  /** #RRGGBB page colour. One per document: refused on a `pageBreak.page`. */
+  background?: string;
+  /** A frame round every page. */
+  border?: PageFrame;
 }
 
 /**

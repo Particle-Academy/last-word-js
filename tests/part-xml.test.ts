@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseDom } from "../src/reader/odt/xml-dom";
-import { declaresDoctype, prologDeclaresDoctype } from "../src/reader/part-xml";
+import { MAX_DEPTH, declaresDoctype, prologDeclaresDoctype, scanAttributes } from "../src/reader/part-xml";
 import { parseXml } from "../src/reader/xml";
 
 const DOCTYPE = `<!DOCTYPE r [<!ENTITY x "LWINT">]>`;
@@ -53,6 +53,38 @@ describe("the gate", () => {
     expect(prologDeclaresDoctype(hidden)).toBe(false);
     expect(parseXml(hidden)).toBeNull();
     expect(declaresDoctype(hidden)).toBe(true);
+  });
+});
+
+describe("the nesting limit", () => {
+  const nested = (depth: number): string => `<?xml version="1.0"?>${"<e>".repeat(depth)}deep${"</e>".repeat(depth)}`;
+
+  it("is 257, the root counted as 1, in both parsers", () => {
+    expect(MAX_DEPTH).toBe(257);
+    expect(parseXml(nested(257))?.name).toBe("e");
+    expect(parseXml(nested(258))).toBeNull();
+    expect(parseDom(nested(257)).name).toBe("e");
+    expect(() => parseDom(nested(258))).toThrow();
+  });
+
+  it("counts a self-closed element as a level, and siblings do not add", () => {
+    const at = (leaf: string): string => `${"<e>".repeat(256)}${leaf}${"</e>".repeat(256)}`;
+    expect(parseXml(at("<f/><f/><f/>"))).not.toBeNull();
+    expect(parseXml(at("<f><g/></f>"))).toBeNull();
+    expect(parseXml(at("<f><!-- <a><b> --><![CDATA[<a><b>]]></f>"))).not.toBeNull();
+  });
+});
+
+describe("attributes", () => {
+  it("are read as written, whatever sits between them", () => {
+    expect(scanAttributes(` a = "1" b='x>/"' junk c="" d=e f="2"`, 0)).toEqual([["a", "1"], ["b", 'x>/"'], ["c", ""], ["f", "2"]]);
+  });
+
+  it("cost their length: a long name without a value is not retried from every character", () => {
+    const started = Date.now();
+    expect(parseXml(`<r ${"a".repeat(2_000_000)}/>`)?.name).toBe("r");
+    expect(parseDom(`<r ${"a".repeat(2_000_000)}/>`).name).toBe("r");
+    expect(Date.now() - started).toBeLessThan(5000);
   });
 });
 

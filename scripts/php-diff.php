@@ -19,6 +19,12 @@ declare(strict_types=1);
  * {"hunks": DocDiff::hunks(a, b)}, which pins the alignment and its tie-break
  * directly. A case that throws answers {"error": ...}.
  *
+ * Whole-engine cases, for the features tests/feature-parity.test.ts compares:
+ *   {"validate": doc}            -> {"errors": Agent::validate(), "repair": Agent::validateAndRepair()}
+ *   {"write": doc, "options"?}   -> {"bytes": base64 of Agent::toBytes()}; options.template is base64
+ *   {"read": base64, "options"?} -> {"read": Agent::read()}
+ *   {"say": doc}                 -> {"describe": ..., "markdown": ...}
+ *
  *   php php-diff.php --op-schema     -> Agent::opSchema()
  *
  * `LAST_WORD_PHP_SRC` is checked before the sibling checkout, as in
@@ -63,6 +69,23 @@ $input = json_decode((string) file_get_contents($argv[1]), true, 512, JSON_THROW
 
 $run = static function (array $case): array {
     try {
+        if (array_key_exists('validate', $case)) {
+            return ['errors' => \LastWord\Agent::validate($case['validate']), 'repair' => \LastWord\Agent::validateAndRepair($case['validate'])];
+        }
+        if (array_key_exists('write', $case)) {
+            $options = array_intersect_key($case['options'] ?? [], array_flip(['template', 'templateParts', 'templateFirstPageOnly', 'images', 'imageLimits']));
+            if (isset($options['template'])) {
+                $options['template'] = (string) base64_decode($options['template'], true); // bytes, never a path
+            }
+
+            return ['bytes' => base64_encode(\LastWord\Agent::toBytes($case['write'], $options))];
+        }
+        if (array_key_exists('read', $case)) {
+            return ['read' => \LastWord\Agent::read((string) base64_decode($case['read'], true), $case['options'] ?? [])];
+        }
+        if (array_key_exists('say', $case)) {
+            return ['describe' => \LastWord\Agent::describe($case['say']), 'markdown' => \LastWord\Agent::toMarkdown($case['say'])];
+        }
         if (array_key_exists('hunks', $case)) {
             return ['hunks' => \LastWord\Ops\DocDiff::hunks($case['hunks'][0], $case['hunks'][1])];
         }

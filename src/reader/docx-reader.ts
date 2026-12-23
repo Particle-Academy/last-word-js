@@ -19,6 +19,7 @@ import { Schema } from "../schema/schema";
 import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
+import { phpInt } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -136,7 +137,7 @@ export class DocxReader {
     this.sectionCursor = 0;
     this.sectionTargets = { header: {}, footer: {} };
     this.contentWidth = contentWidthOf(sections[0]);
-    const page = this.readPage(sections[0]);
+    const page = this.readPage(sections[0], root);
     this.planSections(sections, page ?? {});
     const unrepresented: { where: string; kind: "layout-not-preserved"; count: number }[] = [];
 
@@ -206,7 +207,7 @@ export class DocxReader {
     return { type: SECTION_END, plan } as unknown as Block;
   }
 
-  private readPage(sectPr: XmlNode | undefined): Record<string, unknown> | null {
+  private readPage(sectPr: XmlNode | undefined, document: XmlNode | null = null): Record<string, unknown> | null {
     if (!sectPr) return null;
     const out: Record<string, unknown> = {};
 
@@ -234,7 +235,7 @@ export class DocxReader {
     }
     if (Object.keys(margins).length > 0) out.margins = margins;
 
-    Object.assign(out, this.readBands(sectPr));
+    Object.assign(out, this.readBands(sectPr), pageDecoration(sectPr, document));
 
     return Object.keys(out).length > 0 ? out : null;
   }
@@ -1202,6 +1203,7 @@ function pageChange(from: Record<string, unknown>, to: Record<string, unknown>, 
     if (band !== undefined && JSON.stringify(band) !== JSON.stringify(previous)) out[key] = band;
     else if (band === undefined && previous !== undefined && !(Array.isArray(previous.blocks) && previous.blocks.length === 0)) out[key] = { blocks: [] };
   }
+  if (JSON.stringify(to.border) !== JSON.stringify(from.border)) out.border = to.border ?? { style: "none" };
   return out;
 }
 
@@ -1229,6 +1231,43 @@ function paperKnown(sectPr: XmlNode | undefined): boolean {
   let h = numAttr(pgSz, "h") ?? 15840;
   if (at(pgSz, "orient") === "landscape") [w, h] = [h, w];
   return Object.values(PAGE_SIZES).some((dims) => dims[0] === w && dims[1] === h);
+}
+
+/**
+ * `w:background` and `w:pgBorders` as `page.background` / `page.border`. The writer's
+ * defaults are not surfaced, and a frame whose four edges differ is not one the model can
+ * hold, so it is not read. Mirrors PHP `parsePageDecoration()`.
+ */
+function pageDecoration(sectPr: XmlNode, document: XmlNode | null): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const color = at(el(document, "background"), "color");
+  if (color !== undefined && /^[0-9A-Fa-f]{6}$/.test(color)) out.background = `#${color.toUpperCase()}`;
+
+  const borders = el(sectPr, "pgBorders");
+  if (!borders) return out;
+  const edges = BOX_EDGES.map((edge) => el(borders, edge));
+  if (edges.some((e) => e === undefined)) return out;
+  const spec = (e: XmlNode | undefined) => ({
+    val: at(e, "val") ?? "",
+    sz: phpInt(at(e, "sz")),
+    space: phpInt(at(e, "space")),
+    color: (at(e, "color") ?? "").toUpperCase(),
+  });
+  const first = spec(edges[0]);
+  if (edges.map(spec).some((e) => e.val !== first.val || e.sz !== first.sz || e.color !== first.color)) return out;
+  if (!["single", "double", "dashed", "dotted"].includes(first.val) || first.sz < 1) return out;
+
+  const width = ((first.val === "double" ? 3 : 1) * first.sz) / 8;
+  const top = numAttr(el(sectPr, "pgMar"), "top") ?? 1440;
+  const inset = at(borders, "offsetFrom") === "text" ? top / 20 - first.space - width : first.space;
+  const num = (v: number): number => Math.round(v * 100) / 100;
+  const border: Record<string, unknown> = {};
+  if (first.val !== "single") border.style = first.val;
+  if (Math.abs(width - 0.5) > 1e-9) border.width = num(width);
+  if (/^[0-9A-F]{6}$/.test(first.color) && first.color !== "000000") border.color = `#${first.color}`;
+  if (Math.abs(inset - Schema.PAGE_FRAME_INSET) > 1e-9 && inset >= 0) border.inset = num(inset);
+  out.border = Object.keys(border).length === 0 ? { style: "single" } : border;
+  return out;
 }
 
 function contentWidthOf(sectPr: XmlNode | undefined): number {

@@ -19,6 +19,40 @@
  * what the part actually says, whatever encoding it uses.
  */
 
+/**
+ * The deepest element nesting read, the root counting as 1: 257 is read, 258 is
+ * refused, in every part and both parsers. PHP and Python refuse at the same depth,
+ * and it bounds every recursive walk over a parsed part.
+ */
+export const MAX_DEPTH = 257;
+
+/**
+ * The `name="value"` pairs of a start tag from `at`, values as written, in one pass:
+ * a long run of anything that is not an attribute costs its length and no more.
+ */
+export function scanAttributes(tag: string, at: number): [name: string, raw: string][] {
+  const out: [string, string][] = [];
+  const space = (i: number): boolean => " \t\r\n".includes(tag[i]!);
+  const n = tag.length;
+  while (at < n) {
+    while (at < n && (space(at) || tag[at] === "=" || tag[at] === "/")) at++;
+    const start = at;
+    while (at < n && !space(at) && tag[at] !== "=" && tag[at] !== "/") at++;
+    const name = tag.slice(start, at);
+    while (at < n && space(at)) at++;
+    if (tag[at] !== "=") continue;
+    at++;
+    while (at < n && space(at)) at++;
+    const quote = tag[at];
+    if (quote !== '"' && quote !== "'") continue;
+    const end = tag.indexOf(quote, at + 1);
+    if (end < 0) break;
+    if (name !== "") out.push([name, tag.slice(at + 1, end)]);
+    at = end + 1;
+  }
+  return out;
+}
+
 const UTF8 = new TextDecoder();
 
 /** The encoding a part is written in, or null when this port cannot decode it. */

@@ -10,7 +10,7 @@
  * references. A DOCTYPE is refused before this runs.
  */
 
-import { prologDeclaresDoctype } from "../part-xml";
+import { MAX_DEPTH, prologDeclaresDoctype, scanAttributes } from "../part-xml";
 
 export interface DomElement {
   /** Qualified name as written, e.g. `text:p`. */
@@ -23,9 +23,6 @@ export interface DomElement {
 }
 
 export type DomNode = DomElement | string;
-
-/** The deepest element nesting libxml 2.11 parses without XML_PARSE_HUGE (measured: 257 opens, 258 fails). */
-const MAX_ELEMENT_DEPTH = 257;
 
 export function isElement(node: DomNode | undefined): node is DomElement {
   return typeof node === "object" && node !== null;
@@ -94,10 +91,7 @@ export function parseDom(src: string): DomElement {
     const selfClosing = inner.endsWith("/");
     if (selfClosing) inner = inner.slice(0, -1);
     const element = startTag(inner);
-    // libxml, which the PHP engine parses with, refuses an element nested
-    // deeper than 257 levels without XML_PARSE_HUGE. Refusing at the same depth
-    // keeps the engines agreeing and bounds every recursive walk after this.
-    if (stack.length > MAX_ELEMENT_DEPTH) throw new Error("the document nests elements too deeply");
+    if (stack.length > MAX_DEPTH) throw new Error("the document nests elements too deeply");
     const parent = stack[stack.length - 1]!;
     if (parent === root && root.children.length > 0) throw new Error("more than one root element");
     parent.children.push(element);
@@ -124,17 +118,15 @@ function tagEnd(src: string, from: number): number {
   return -1;
 }
 
-const ATTR = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-
 function startTag(inner: string): DomElement {
   const m = /^\s*([^\s]+)/.exec(inner);
   if (!m) throw new Error("empty start tag");
   const name = m[1]!;
   const attrs = new Map<string, string>();
-  for (const a of inner.slice(m[0].length).matchAll(ATTR)) {
+  for (const [key, value] of scanAttributes(inner, m[0].length)) {
     // Attribute-value normalisation: literal white space becomes a space.
-    const raw = (a[2] ?? a[3] ?? "").replace(/\r\n?/g, "\n").replace(/[\t\n\r]/g, " ");
-    if (!attrs.has(a[1]!)) attrs.set(a[1]!, unescape(raw));
+    const raw = value.replace(/\r\n?/g, "\n").replace(/[\t\n\r]/g, " ");
+    if (!attrs.has(key)) attrs.set(key, unescape(raw));
   }
   const colon = name.indexOf(":");
   return { name, local: colon >= 0 ? name.slice(colon + 1) : name, attrs, children: [] };

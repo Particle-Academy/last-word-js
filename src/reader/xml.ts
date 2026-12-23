@@ -4,7 +4,7 @@
  * by local name, matching how the PHP reader accesses SimpleXML.
  */
 
-import { prologDeclaresDoctype } from "./part-xml";
+import { MAX_DEPTH, prologDeclaresDoctype, scanAttributes } from "./part-xml";
 
 export interface XmlNode {
   name: string;
@@ -57,20 +57,13 @@ function findTagEnd(src: string, from: number): number {
   return src.length;
 }
 
-const ATTR_RE = /([^\s=/]+)\s*=\s*("([^"]*)"|'([^']*)')/g;
-
 function parseTag(inner: string): { name: string; attrs: Record<string, string> } {
   const trimmed = inner.trim();
   let i = 0;
   while (i < trimmed.length && !/\s/.test(trimmed[i]!)) i++;
   const name = trimmed.slice(0, i);
   const attrs: Record<string, string> = {};
-  const rest = trimmed.slice(i);
-  for (const m of rest.matchAll(ATTR_RE)) {
-    const key = localName(m[1]!);
-    const value = unescapeXml(m[3] ?? m[4] ?? "");
-    attrs[key] = value;
-  }
+  for (const [key, raw] of scanAttributes(trimmed, i)) attrs[localName(key)] = unescapeXml(raw);
   return { name, attrs };
 }
 
@@ -113,6 +106,8 @@ export function parseXml(src: string): XmlNode | null {
       const tagContent = src.slice(i + 1, end);
       const selfClosing = tagContent.endsWith("/");
       const { name, attrs } = parseTag(selfClosing ? tagContent.slice(0, -1) : tagContent);
+      // The root is stack[0]'s child, so the stack holds one entry per open level.
+      if (stack.length > MAX_DEPTH) return null;
       const node: XmlNode = { name: localName(name), attrs, children: [], text: "" };
       stack[stack.length - 1]!.children.push(node);
       if (!selfClosing) stack.push(node);

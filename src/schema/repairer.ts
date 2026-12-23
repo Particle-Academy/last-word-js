@@ -1,7 +1,7 @@
 import { clone, isNumeric, isPlainObject } from "../util";
 import { Schema } from "./schema";
 import type { ValidationError } from "./types";
-import { hasFootnote, validateChart } from "./validator";
+import { Validator, hasFootnote, validateChart } from "./validator";
 import { chartLabel } from "../helpers/chart";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -90,6 +90,7 @@ export class Repairer {
     // note, as PHP does: a header or footer cannot hold one. Every band key,
     // first and even included (PHP 0.16.0).
     if (isPlainObject(out.page)) {
+      out.page = this.repairPageDecoration(out.page, "/page");
       for (const kind of Schema.PAGE_BANDS) {
         const band = out.page[kind];
         if (isPlainObject(band) && Array.isArray((band as Any).blocks)) {
@@ -104,6 +105,22 @@ export class Repairer {
     }
 
     return out;
+  }
+
+  /** A page colour or frame that would not validate goes, with the reason: guessing one is not repair. */
+  private repairPageDecoration(input: Any, at: string): Any {
+    const page: Any = { ...input };
+    for (const key of ["background", "border"]) {
+      if (!(key in page)) continue;
+      const probe: Any = { [key]: page[key] };
+      for (const k of ["size", "orientation"]) if (page[k] !== undefined) probe[k] = page[k];
+      const bad = new Validator().validate({ page: probe, blocks: [] }).find((e) => e.path.startsWith(`/page/${key}`));
+      if (bad !== undefined) {
+        delete page[key];
+        this.notes.push({ path: `${at}/${key}`, message: `removed an invalid page ${key}: ${bad.message}` });
+      }
+    }
+    return page;
   }
 
   /**
@@ -147,7 +164,7 @@ export class Repairer {
       delete page.background;
       this.notes.push({ path: `${path}/page/background`, message: "removed background from the break: a document has one page colour" });
     }
-    out.page = page;
+    out.page = isPlainObject(page) ? this.repairPageDecoration(page, `${path}/page`) : page;
     return out;
   }
 
