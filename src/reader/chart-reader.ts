@@ -7,6 +7,7 @@
  * Bar, line and pie only. Anything else -- radar, scatter, 3-D, a part that is
  * not XML -- returns null and the reader skips the drawing.
  */
+import { append } from "../util";
 import { at, el, els, parseXml, type XmlNode } from "./xml";
 import { DEFAULT_PALETTE, chartParseNum } from "../helpers/chart";
 
@@ -151,7 +152,7 @@ function descendants(node: XmlNode, name: string): XmlNode[] {
   const out: XmlNode[] = [];
   for (const child of node.children) {
     if (child.name === name) out.push(child);
-    out.push(...descendants(child, name));
+    append(out, descendants(child, name));
   }
   return out;
 }

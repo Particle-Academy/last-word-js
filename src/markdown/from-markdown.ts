@@ -5,6 +5,7 @@
  * `Markdown\MarkdownBridge::fromMarkdown`.
  */
 
+import { append } from "../util";
 import { mergeRuns } from "../reader/docx-reader";
 import type { Block, Doc, ListItem, Run } from "../schema/types";
 
@@ -306,7 +307,7 @@ export function parseInline(text: string): Run[] {
           if (italic) run.italic = true;
           if (strike) run.strike = true;
         }
-        runs.push(...inner);
+        append(runs, inner);
         i = match.end;
         continue;
       }

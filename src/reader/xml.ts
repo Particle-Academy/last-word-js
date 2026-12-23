@@ -5,7 +5,7 @@
  * namespace for the few places that must tell two of the same name apart.
  */
 
-import { MAX_DEPTH, NamespaceScope, prologDeclaresDoctype, scanAttributes } from "./part-xml";
+import { MAX_DEPTH, NamespaceScope, isXmlChar, prologDeclaresDoctype, scanAttributes } from "./part-xml";
 
 export interface XmlNode {
   name: string;
@@ -32,6 +32,9 @@ function localName(name: string): string {
   return idx >= 0 ? name.slice(idx + 1) : name;
 }
 
+/** Thrown for text that is not XML, caught by `parseXml()`: the part is refused, as any malformed one is. */
+class Malformed extends Error {}
+
 function unescapeXml(s: string): string {
   if (s.indexOf("&") < 0) return s;
   return s.replace(/&(#x?[0-9a-fA-F]+|\w+);/g, (m, ent: string) => {
@@ -49,7 +52,8 @@ function unescapeXml(s: string): string {
       default:
         if (ent[0] === "#") {
           const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-          return Number.isFinite(code) ? String.fromCodePoint(code) : m;
+          if (!isXmlChar(code)) throw new Malformed();
+          return String.fromCodePoint(code);
         }
         return m;
     }
@@ -76,16 +80,29 @@ function parseTag(inner: string, outer: NamespaceScope): Pick<XmlNode, "name" | 
   let i = 0;
   while (i < trimmed.length && !/\s/.test(trimmed[i]!)) i++;
   const name = trimmed.slice(0, i);
-  const attrs: Record<string, string> = {};
+  const attrs = Object.create(null) as Record<string, string>;
   const raw = scanAttributes(trimmed, i).map(([key, value]) => [key, unescapeXml(value)] as const);
   for (const [key, value] of raw) attrs[localName(key)] = value;
   const scope = outer.inside(raw);
   return { name: localName(name), attrs, ns: scope.of(name) ?? "", scope };
 }
 
-/** The part's root element, or null when it is empty or refused: see `part-xml.ts`. */
-export function parseXml(src: string): XmlNode | null {
+/**
+ * The part's root element, or null when it is empty or refused: see `part-xml.ts`. `refuse`
+ * answers for a part holding a reference to a character XML cannot hold, or nested past
+ * `MAX_DEPTH`.
+ */
+export function parseXml(src: string, refuse: () => null = () => null): XmlNode | null {
   if (prologDeclaresDoctype(src)) return null;
+  try {
+    return parse(src);
+  } catch (error) {
+    if (error instanceof Malformed) return refuse();
+    throw error;
+  }
+}
+
+function parse(src: string): XmlNode | null {
   let i = 0;
   const n = src.length;
   const root: XmlNode = { name: "#root", attrs: {}, children: [], text: "", ns: "", scope: new NamespaceScope() };
@@ -124,7 +141,7 @@ export function parseXml(src: string): XmlNode | null {
       const parent = stack[stack.length - 1]!;
       const tag = parseTag(selfClosing ? tagContent.slice(0, -1) : tagContent, parent.scope);
       // The root is stack[0]'s child, so the stack holds one entry per open level.
-      if (stack.length > MAX_DEPTH) return null;
+      if (stack.length > MAX_DEPTH) throw new Malformed();
       const node: XmlNode = { ...tag, children: [], text: "" };
       parent.children.push(node);
       if (!selfClosing) stack.push(node);

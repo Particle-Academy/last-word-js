@@ -17,7 +17,7 @@ const TEMPLATE_MESSAGES: Record<string, string> = {
   not_convertible: "This package has no single content-type declaration that can be rewritten.",
   odf_mimetype: "An OpenDocument package must store its mimetype entry first and uncompressed.",
   bad_target: 'The conversion target must be "document" or "template".',
-  refused_declaration: "This package's content types declare a DOCTYPE, or cannot be read, so what it declares cannot be checked.",
+  refused_declaration: "This package's content types declare a DOCTYPE, nest too deeply, or cannot be read, so what it declares cannot be checked.",
 };
 
 /**

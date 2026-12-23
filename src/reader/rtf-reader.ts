@@ -36,6 +36,7 @@
  * by what remains; numeric parameters are bounded; every read is in range.
  */
 
+import { append } from "../util";
 import type { Block, Doc } from "../schema/types";
 import { DEFAULT_CODE_PAGE, REPLACEMENT, decodeCodePage, fromCodePoint } from "./code-page";
 import { hyperlink } from "./doc-reader";
@@ -649,7 +650,7 @@ export class RtfReader {
 
   private flushLists(): void {
     if (this.listEntries.length > 0) {
-      this.blocks.push(...Structure.lists(this.listEntries));
+      append(this.blocks, Structure.lists(this.listEntries));
       this.listEntries = [];
     }
   }

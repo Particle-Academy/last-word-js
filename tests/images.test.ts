@@ -15,6 +15,18 @@ const TINY_JPEG = new Uint8Array([
   0xff, 0xd9, // EOI
 ]);
 
+describe("an image type from a data URL", () => {
+  it("never becomes markup or a path in the package", () => {
+    for (const type of ['x"/><y', "x/../../y", "a b"]) {
+      const doc: Any = { blocks: [{ type: "image", src: RED_PNG.replace("image/png", `image/${type}`), widthPx: 10, heightPx: 10 }] };
+      const files = unzipSync(Agent.toBytes(doc));
+      const media = Object.keys(files).filter((n) => n.startsWith("word/media/"));
+      expect(media.every((n) => /^word[/]media[/][a-z0-9]+[.][a-z0-9]+$/.test(n)), media.join()).toBe(true);
+      expect(new TextDecoder().decode(files["[Content_Types].xml"])).not.toContain(type);
+    }
+  });
+});
+
 describe("image dimension sniffing (vector 7)", () => {
   it("reads PNG IHDR dimensions", () => {
     const decoded = parseDataUrl(RED_PNG)!;

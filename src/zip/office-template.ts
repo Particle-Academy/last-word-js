@@ -27,7 +27,7 @@
  * @internal
  */
 import { OfficeTemplateRefused } from "../exceptions";
-import { isElement, parseDom, type DomElement } from "../reader/odt/xml-dom";
+import { NestingTooDeep, isElement, parseDom, type DomElement } from "../reader/odt/xml-dom";
 import { decodePart, partIsRefused } from "../reader/part-xml";
 import { crc32 } from "./crc32";
 import { SourceArchive, type ArchiveEntry } from "./source-archive";
@@ -351,14 +351,20 @@ function rebuild(zip: SourceArchive, replacements: Map<string, Uint8Array>): Uin
 
 // ─── Helpers ───────────────────────────────────────────────────────────
 
-/** Strict parse; null when the part is absent, empty, carries a DOCTYPE or does not parse. */
+/**
+ * Strict parse; null when the part is absent, empty, carries a DOCTYPE or does not parse.
+ *
+ * @throws OfficeTemplateRefused `refused_declaration` when it nests past the reader's limit
+ */
 function dom(xml: Uint8Array | string | null): DomElement | null {
   if (xml === null) return null;
   const text = decodePart(typeof xml === "string" ? fromLatin1(xml) : xml);
   if (text === "") return null;
   try {
     return parseDom(text);
-  } catch {
+  } catch (error) {
+    // Well formed as far as it was read, so not a part to treat as holding nothing.
+    if (error instanceof NestingTooDeep) throw new OfficeTemplateRefused("refused_declaration");
     return null;
   }
 }

@@ -27,6 +27,20 @@ export function phpRound2(v: number): number {
   return phpRound(Number((v * 100).toPrecision(15))) / 100 + 0;
 }
 
+/** Adds every item of a list to another. Not `push(...items)`: that passes each one as an argument, and a long list overflows the stack. */
+export function append<T>(list: T[], items: Iterable<T>): void {
+  for (const item of items) list.push(item);
+}
+
+/** Any value as text: "" for what has none, such as an object whose own `toString` is not a function. */
+export function asText(v: unknown): string {
+  try {
+    return String(v ?? "");
+  } catch {
+    return "";
+  }
+}
+
 /** structuredClone with JSON fallback. */
 export function clone<T>(v: T): T {
   return typeof structuredClone === "function"

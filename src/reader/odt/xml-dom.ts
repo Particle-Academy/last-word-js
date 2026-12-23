@@ -10,7 +10,7 @@
  * references. A DOCTYPE is refused before this runs.
  */
 
-import { MAX_DEPTH, prologDeclaresDoctype, scanAttributes } from "../part-xml";
+import { MAX_DEPTH, isXmlChar, prologDeclaresDoctype, scanAttributes } from "../part-xml";
 
 export interface DomElement {
   /** Qualified name as written, e.g. `text:p`. */
@@ -27,6 +27,9 @@ export type DomNode = DomElement | string;
 export function isElement(node: DomNode | undefined): node is DomElement {
   return typeof node === "object" && node !== null;
 }
+
+/** What `parseDom()` throws for a part nested past `MAX_DEPTH`. */
+export class NestingTooDeep extends Error {}
 
 export function parseDom(src: string): DomElement {
   if (prologDeclaresDoctype(src)) throw new Error("markup declarations are not allowed");
@@ -91,7 +94,7 @@ export function parseDom(src: string): DomElement {
     const selfClosing = inner.endsWith("/");
     if (selfClosing) inner = inner.slice(0, -1);
     const element = startTag(inner);
-    if (stack.length > MAX_DEPTH) throw new Error("the document nests elements too deeply");
+    if (stack.length > MAX_DEPTH) throw new NestingTooDeep("the document nests elements too deeply");
     const parent = stack[stack.length - 1]!;
     if (parent === root && root.children.length > 0) throw new Error("more than one root element");
     parent.children.push(element);
@@ -144,9 +147,7 @@ function unescape(s: string): string {
     }
     if (ent[0] !== "#") throw new Error(`undefined entity ${whole}`);
     const code = ent[1] === "x" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-    if (!(code === 0x9 || code === 0xa || code === 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff))) {
-      throw new Error(`invalid character reference ${whole}`);
-    }
+    if (!isXmlChar(code)) throw new Error(`invalid character reference ${whole}`);
     return String.fromCodePoint(code);
   });
 }

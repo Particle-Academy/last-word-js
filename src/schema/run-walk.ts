@@ -7,8 +7,12 @@ type Any = any;
 /** Where a run sits: a footnote's or a text box's runs are not body text. */
 export type RunWhere = "body" | "footnote" | "band" | "textbox";
 
-/** How deep blocks nest before a walk stops, as PHP's `Portable::MAX_DEPTH`. */
-export const MAX_WALK_DEPTH = 64;
+/**
+ * How deep blocks nest before a walk stops. A part's elements nest at most this deep (the
+ * reader's `MAX_DEPTH`), and a block is at least one, so no walk stops short in a document
+ * that was read.
+ */
+export const MAX_WALK_DEPTH = 257;
 
 type RunFn = (run: Any, path: string, where: RunWhere, ownerPath: string, index: number) => Any;
 
@@ -25,8 +29,9 @@ interface Walk {
 
 /**
  * The document with every run replaced by what `fn` returns for it; the input is never
- * modified. Body blocks first (a footnote's runs where its mark is, a break's bands where
- * the break is), then the page's bands. Mirrors PHP `Schema\RunWalk`.
+ * modified, and what no run changed in is the input's own object. Body blocks first (a
+ * footnote's runs where its mark is, a break's bands where the break is), then the page's
+ * bands. Mirrors PHP `Schema\RunWalk`.
  */
 export function mapRuns(doc: Any, fn: RunFn): Any {
   return walk(doc, { run: fn, shapes: true });
@@ -39,6 +44,20 @@ export function mapRuns(doc: Any, fn: RunFn): Any {
 export function mapOwners(doc: Any, owner?: OwnerFn, run?: RunFn): Any {
   return walk(doc, { ...(owner ? { owner } : {}), ...(run ? { run } : {}), shapes: false });
 }
+
+/** `list.map(fn)`, or the list itself when nothing in it changed. */
+function mapped(list: Any[], fn: (one: Any, i: number) => Any): Any[] {
+  let changed = false;
+  const out = list.map((one, i) => {
+    const next = fn(one, i);
+    changed ||= next !== one;
+    return next;
+  });
+  return changed ? out : list;
+}
+
+/** The object with one key set, or itself when that is what it holds. */
+const put = (value: Any, key: string, next: Any): Any => (value[key] === next ? value : { ...value, [key]: next });
 
 function walk(doc: Any, fn: Walk): Any {
   const out: Any = { ...doc };
@@ -64,11 +83,11 @@ export function foldCase(name: string): string {
 }
 
 function mapPage(page: Any, at: string, fn: Walk): Any {
-  const out: Any = { ...page };
+  let out: Any = page;
   for (const kind of Schema.PAGE_BANDS) {
     const band = out[kind];
     if (isPlainObject(band) && Array.isArray(band.blocks)) {
-      out[kind] = { ...band, blocks: mapBlocks(band.blocks, `${at}/${kind}/blocks`, "band", fn, 0) };
+      out = put(out, kind, put(band, "blocks", mapBlocks(band.blocks, `${at}/${kind}/blocks`, "band", fn, 0)));
     }
   }
   return out;
@@ -76,7 +95,7 @@ function mapPage(page: Any, at: string, fn: Walk): Any {
 
 function mapBlocks(blocks: Any[], path: string, where: RunWhere, fn: Walk, depth: number): Any[] {
   if (depth > MAX_WALK_DEPTH) return blocks;
-  return blocks.map((block, i) => {
+  return mapped(blocks, (block, i) => {
     if (!isPlainObject(block)) return block;
     const at = `${path}/${i}`;
     switch (block.type) {
@@ -84,31 +103,33 @@ function mapBlocks(blocks: Any[], path: string, where: RunWhere, fn: Walk, depth
       case "paragraph":
         return mapOwner(block, at, where, block.type, fn, depth);
       case "list":
-        return Array.isArray(block.items) ? { ...block, items: mapItems(block.items, `${at}/items`, where, fn, depth) } : block;
+        return Array.isArray(block.items) ? put(block, "items", mapItems(block.items, `${at}/items`, where, fn, depth)) : block;
       case "shape":
         // A text box's runs: nothing treats them as body text.
-        return fn.shapes && Array.isArray(block.blocks) ? { ...block, blocks: mapBlocks(block.blocks, `${at}/blocks`, where === "body" ? "textbox" : where, fn, depth + 1) } : block;
+        return fn.shapes && Array.isArray(block.blocks) ? put(block, "blocks", mapBlocks(block.blocks, `${at}/blocks`, where === "body" ? "textbox" : where, fn, depth + 1)) : block;
       case "quote":
-        return Array.isArray(block.blocks) ? { ...block, blocks: mapBlocks(block.blocks, `${at}/blocks`, where, fn, depth + 1) } : block;
+        return Array.isArray(block.blocks) ? put(block, "blocks", mapBlocks(block.blocks, `${at}/blocks`, where, fn, depth + 1)) : block;
       case "table":
         if (!Array.isArray(block.rows)) return block;
-        return {
-          ...block,
-          rows: block.rows.map((row: Any, r: number) =>
+        return put(
+          block,
+          "rows",
+          mapped(block.rows, (row, r) =>
             isPlainObject(row) && Array.isArray(row.cells)
-              ? {
-                  ...row,
-                  cells: row.cells.map((cell: Any, c: number) =>
+              ? put(
+                  row,
+                  "cells",
+                  mapped(row.cells, (cell, c) =>
                     isPlainObject(cell) && Array.isArray(cell.blocks)
-                      ? { ...cell, blocks: mapBlocks(cell.blocks, `${at}/rows/${r}/cells/${c}/blocks`, where, fn, depth + 1) }
+                      ? put(cell, "blocks", mapBlocks(cell.blocks, `${at}/rows/${r}/cells/${c}/blocks`, where, fn, depth + 1))
                       : cell,
                   ),
-                }
+                )
               : row,
           ),
-        };
+        );
       case "pageBreak":
-        return isPlainObject(block.page) ? { ...block, page: mapPage(block.page, `${at}/page`, fn) } : block;
+        return isPlainObject(block.page) ? put(block, "page", mapPage(block.page, `${at}/page`, fn)) : block;
       default:
         return block;
     }
@@ -117,11 +138,11 @@ function mapBlocks(blocks: Any[], path: string, where: RunWhere, fn: Walk, depth
 
 function mapItems(items: Any[], path: string, where: RunWhere, fn: Walk, depth: number): Any[] {
   if (depth > MAX_WALK_DEPTH) return items;
-  return items.map((item, i) => {
+  return mapped(items, (item, i) => {
     if (!isPlainObject(item)) return item;
     const at = `${path}/${i}`;
     const out = mapOwner(item, at, where, "item", fn, depth);
-    return Array.isArray(out.children) ? { ...out, children: mapItems(out.children, `${at}/children`, where, fn, depth + 1) } : out;
+    return Array.isArray(out.children) ? put(out, "children", mapItems(out.children, `${at}/children`, where, fn, depth + 1)) : out;
   });
 }
 
@@ -129,13 +150,13 @@ function mapItems(items: Any[], path: string, where: RunWhere, fn: Walk, depth: 
 function mapOwner(input: Any, at: string, where: RunWhere, kind: OwnerKind, fn: Walk, depth: number): Any {
   const owner: Any = fn.owner ? fn.owner(input, at, where, kind) : input;
   if (!Array.isArray(owner.runs)) return owner;
-  const runs = owner.runs.map((run: Any, j: number) => {
+  const runs = mapped(owner.runs, (run, j) => {
     if (!isPlainObject(run)) return run;
     const path = `${at}/runs/${j}`;
     const out: Any = fn.run ? fn.run(run, path, where, at, j) : run;
     if (!isPlainObject(out.footnote) || !Array.isArray(out.footnote.blocks)) return out;
     const blocks = mapBlocks(out.footnote.blocks, `${path}/footnote/blocks`, where === "body" ? "footnote" : where, fn, depth + 1);
-    return { ...out, footnote: { ...out.footnote, blocks } };
+    return put(out, "footnote", put(out.footnote, "blocks", blocks));
   });
-  return { ...owner, runs };
+  return put(owner, "runs", runs);
 }

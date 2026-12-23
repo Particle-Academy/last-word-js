@@ -30,6 +30,7 @@
  * is walked with a depth limit.
  */
 
+import { append } from "../util";
 import { Schema } from "../schema/schema";
 import type { Block, Doc } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
@@ -163,7 +164,7 @@ export class OdtReader {
   private blocks(container: DomElement, depth: number): Block[] {
     const blocks: Block[] = [];
     for (const node of container.children) {
-      if (isElement(node) && depth <= MAX_DEPTH) blocks.push(...this.block(node, depth + 1));
+      if (isElement(node) && depth <= MAX_DEPTH) append(blocks, this.block(node, depth + 1));
     }
     return blocks;
   }

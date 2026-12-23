@@ -104,8 +104,9 @@ a break's `page`; a `columnBreak` block moves on to the next column early:
   `columnBreak`, the text after. Where the model cannot hold one (one column, a
   list item, a table cell, a quote, code, a header, a footnote) it reads as a
   newline, so no words fuse, and is counted the same way.
-- **Tables, charts and images** in a section with columns size against the
-  narrowest column.
+- **Tables and charts** in a section with columns size against the narrowest
+  column. An image does not: it is capped at 6.5in (624px) only, so give one in
+  a narrow column a `widthPx` that fits.
 - **Only the .docx draws columns today.** last-word-ui draws one column and a new
   page at a continuous break; the markdown bridge drops a `columnBreak`. PHP's
   fine-print refuses a `columnBreak` block: remove those first.
@@ -334,7 +335,8 @@ const doc = {
   that uses those ids reads back as it was written. A range without an end
   closes at its reference; one that never closes is dropped, not stretched to
   the end of the document. A reference with no range is a point. Every comment
-  dropped (unanchored, outside the body, over a cap) is counted in
+  dropped (unanchored, outside the body, over a cap, or about something the
+  model has no run for, such as a code block or a page break) is counted in
   `unrepresented` as `{where: "/comments", kind: "comment", count}`, and a text
   cut at the cap as `{where: "/comments/<n>/text", kind: "comment", count: 1}`.
 - **No timestamp is added.** `w:date` is written only when the model has a
@@ -482,6 +484,14 @@ const doc = {
 - **Images are data URLs (PNG/JPEG).** Without `widthPx` / `heightPx` the size
   is sniffed and capped at 6.5in wide.
 - **There is no `layout()`** (page count); that is PHP only for now.
+- **Blocks nest to a limit.** A part may nest 257 levels of elements, and a quote
+  takes 2, a table 3 and a text box 11. A document past it is invalid
+  (`code: "nesting_too_deep"`), `validateAndRepair()` returns it unchanged, and
+  `read()` throws on a file past it.
+- **A header, footer or footnote a file repeats is copied at each use**, so you can
+  change one alone. Copies past 2,000,000 values or 32 Mi characters, and header
+  and footer images past 32 MiB over every use, are left out and counted in
+  `unrepresented` (`layout-not-preserved`).
 - **Archive limits:** oversize, unsafe or unsupported archives throw the
   exported `ArchiveRefused` with a constant `reason`.
 

@@ -140,14 +140,17 @@ function normalizeHex(hex: string): string {
 
 const isNum = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
 
+/** A whole number of units, held to what a 32-bit field takes, so none is written as `Infinity` or `1e+21`. */
+const whole = (v: number): number => Math.max(-2147483647, Math.min(2147483647, Math.round(v)));
+
 /** Points → twips. */
 function twips(pt: unknown): number | null {
-  return isNum(pt) ? Math.round(pt * 20) : null;
+  return isNum(pt) ? whole(pt * 20) : null;
 }
 
 /** Points → half-points (w:sz on a run). */
 function halfPoints(pt: unknown): number | null {
-  return isNum(pt) && pt > 0 ? Math.round(pt * 2) : null;
+  return isNum(pt) && pt > 0 ? whole(pt * 2) : null;
 }
 
 /** #RRGGBB → RRGGBB, upper-cased. Anything else is null. */
@@ -225,7 +228,7 @@ function borderEdgeXml(tag: string, border: Any): string {
   const width = isNum(border?.width) ? border.width : 0.5;
   const sz = Math.max(2, Math.min(96, Math.round(width * 8)));
   const color = hex(border?.color) ?? "auto";
-  return `<w:${tag} w:val="${style}" w:sz="${sz}" w:space="0" w:color="${color}"/>`;
+  return `<w:${tag} w:val="${Xml.attr(style)}" w:sz="${sz}" w:space="0" w:color="${color}"/>`;
 }
 
 /**
@@ -1222,7 +1225,7 @@ export class DocxWriter {
     const after = twips(block?.spaceAfter);
     if (after !== null) spacing += ` w:after="${after}"`;
     if (isNum(block?.lineHeight) && block.lineHeight > 0) {
-      spacing += ` w:line="${Math.round(block.lineHeight * 240)}" w:lineRule="auto"`;
+      spacing += ` w:line="${whole(block.lineHeight * 240)}" w:lineRule="auto"`;
     }
     if (spacing !== "") inner += `<w:spacing${spacing}/>`;
 
@@ -1507,7 +1510,7 @@ export class DocxWriter {
     if (content.startsWith("<w:p>")) {
       let at = "<w:p>".length;
       if (content.slice(at, at + "<w:pPr>".length) === "<w:pPr>") {
-        at = content.indexOf("</w:pPr>") + "</w:pPr>".length;
+        at = endOfElement(content, at, "w:pPr");
       }
       content = content.slice(0, at) + mark + content.slice(at);
     } else {
@@ -1728,8 +1731,8 @@ export class DocxWriter {
     this.rels.push({ id: rid, type: REL_IMAGE, target: `media/${name}`, external: false });
 
     const { width, height } = resolveImageSize(block, decoded.bytes);
-    const cx = Math.max(1, Math.round(width * EMU_PER_PX));
-    const cy = Math.max(1, Math.round(height * EMU_PER_PX));
+    const cx = Math.max(1, whole(width * EMU_PER_PX));
+    const cy = Math.max(1, whole(height * EMU_PER_PX));
 
     const n = ++this.drawingId;
     const id = this.drawingIdOffset + n;
@@ -1814,7 +1817,7 @@ export class DocxWriter {
       cx = column;
     }
     cx = Math.max(1, cx);
-    return [cx, Math.max(1, cy ?? Math.round(cx * DEFAULT_ASPECT))];
+    return [whole(cx), Math.max(1, whole(cy ?? cx * DEFAULT_ASPECT))];
   }
 
   // ── Parts ─────────────────────────────────────────────────────────────────
@@ -2150,6 +2153,19 @@ function encode(xml: string): Uint8Array {
   return encoder.encode(xml);
 }
 
+/** Just past the end of the element that opens at `at`, whatever elements of the same name are inside it. */
+function endOfElement(xml: string, at: number, name: string): number {
+  const tag = new RegExp(`<(/?)${name}(?=[ />])[^>]*?(/?)>`, "g");
+  tag.lastIndex = at;
+  let depth = 0;
+  for (let m = tag.exec(xml); m !== null; m = tag.exec(xml)) {
+    if (m[2] === "/") continue;
+    depth += m[1] === "/" ? -1 : 1;
+    if (depth === 0) return tag.lastIndex;
+  }
+  return xml.length;
+}
+
 function clampLevel(level: Any): number {
   const n = Number.isFinite(Number(level)) ? Math.trunc(Number(level)) : 1;
   return Math.min(6, Math.max(1, n));
@@ -2165,7 +2181,8 @@ function extForMime(mime: string): string {
     case "image/gif":
       return "gif";
     default:
-      return mime.split("/")[1] ?? "bin";
+      // The rest of a data URL's type is the document's own string: a name in the package takes a plain one only.
+      return /^image\/([a-z0-9][a-z0-9.+-]*)$/.exec(mime)?.[1] ?? "bin";
   }
 }
 

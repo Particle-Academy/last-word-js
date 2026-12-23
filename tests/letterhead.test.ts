@@ -73,7 +73,48 @@ const HOSTILE: Record<string, Record<string, string | Uint8Array | null>> = {
   "no document": { "word/document.xml": null, "word/doc.xml": "<x/>" },
 };
 
+const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
+const inHeader = (inner: string): Record<string, string> => ({ "word/header1.xml": hdr(inner), "word/_rels/header1.xml.rels": rels() });
+/** Parts Word cannot open. A template's are copied as they are, so each is refused. */
+const MALFORMED: Record<string, Record<string, string | Uint8Array>> = {
+  "a bare ampersand": inHeader(`<w:p>${text("R & D")}</w:p>`),
+  "an entity nobody declared": inHeader(`<w:p>${text("a&nbsp;b")}</w:p>`),
+  "a reference to no character": inHeader(`<w:p>${text("&#0;")}</w:p>`),
+  "a bare ampersand in an attribute": inHeader('<w:p w:rsidR="a&b"/>'),
+  "a repeated attribute": inHeader('<w:p w:rsidR="1" w:rsidR="2"/>'),
+  "one attribute under two prefixes": inHeader('<w:p xmlns:x="http://schemas.openxmlformats.org/wordprocessingml/2006/main" w:rsidR="1" x:rsidR="2"/>'),
+  "an unquoted attribute": inHeader("<w:p w:rsidR=1/>"),
+  "an attribute with no value": inHeader("<w:p w:rsidR/>"),
+  "attributes with nothing between them": inHeader('<w:p w:rsidR="1"w:rsidP="2"/>'),
+  "a < in an attribute": inHeader('<w:p w:rsidR="<"/>'),
+  "a control character": inHeader(`<w:p>${text(`a${String.fromCharCode(1)}b`)}</w:p>`),
+  "bytes that are not UTF-8": { ...inHeader("<w:p/>"), "word/header1.xml": new Uint8Array(Buffer.concat([Buffer.from(hdr("<w:p>").replace("</w:hdr>", "")), Buffer.from([0x3c, 0x21, 0x2d, 0x2d, 0xc3, 0x28, 0x2d, 0x2d, 0x3e]), Buffer.from("</w:p></w:hdr>")])) },
+  "an element name that starts with a digit": inHeader("<w:1p/>"),
+  "an element name with two colons": inHeader("<w:p:q/>"),
+  "an element name with a bad character": inHeader("<w:p!/>"),
+  "]]> in text": inHeader(`<w:p>${text("a]]>b")}</w:p>`),
+  "-- in a comment": inHeader("<!-- a -- b --><w:p/>"),
+  "a comment that ends in a dash": inHeader("<!-- a ---><w:p/>"),
+  "a late XML declaration": inHeader('<?xml version="1.0"?><w:p/>'),
+  "white space before the XML declaration": { ...inHeader(""), "word/header1.xml": ` ${hdr("<w:p/>")}` },
+  "an XML declaration with no version": { ...inHeader(""), "word/header1.xml": hdr("<w:p/>").replace('version="1.0"', 'encoding="UTF-8"') },
+  "an attribute on an end tag": inHeader('<w:p></w:p w:x="1">'),
+  "malformed styles": { "word/styles.xml": '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:styleId="a&b"/></w:styles>' },
+  "a malformed theme": { "word/theme/theme1.xml": "<a:theme" },
+};
+
 describe("templateParts: a customer's letterhead", () => {
+  it("refuses a part that is not well-formed, and carries every legal way of writing one", () => {
+    for (const [name, over] of Object.entries(MALFORMED)) {
+      expect(() => Agent.toBytes(doc(), { template: letterhead(over), templateParts: ALL }), name).toThrow(/^The template's [\w ]+ part is not well-formed XML[.]$/);
+    }
+    const legal =
+      `<!-- a - b --><?mso-application progid="x"?><?empty?><w:p\n w:rsidR = '"' w:rsidP="&#x41;&#10;&apos;>"\t></w:p ><w:p>${text("&amp;&lt; ]] > é\u{1F600}")}<w:r><w:t><![CDATA[a & b < c]]></w:t></w:r></w:p>`;
+    const header = `\uFEFF${hdr(legal).replace(/<\?xml[^>]*\?>/, "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n")}\n<!-- end -->\n`;
+    const out = unzipSync(Agent.toBytes(doc(), { template: letterhead({ ...inHeader(""), "word/header1.xml": utf8(header) }), templateParts: ALL }));
+    expect(Buffer.from(out["word/header1.xml"]!)).toEqual(Buffer.from(header));
+  });
+
   it("carries the header and footer byte for byte, with their media, links and page", () => {
     const template = letterhead();
     const ours = parts(Agent.toBytes(doc(), { template, templateParts: ALL }));
@@ -113,7 +154,7 @@ describe("templateParts: a customer's letterhead", () => {
     expect(() => Agent.toBytes(doc(), { template: letterhead(), templateFirstPageOnly: "yes" as Any })).toThrow("templateFirstPageOnly must be true or false.");
   });
 
-  it.skipIf(!PHP_READY)("is PHP's: the parts and the read for every pair, and the refusals", () => {
+  it.skipIf(!PHP_READY)("is PHP's: the parts and the read for every pair, and the refusals", { timeout: 60000 }, () => {
     sameFiles(WRITES);
     const theirs = askPhp(Object.values(HOSTILE).map((over) => ({ write: doc(), options: { template: b64(letterhead(over)), templateParts: ALL } })));
     Object.entries(HOSTILE).forEach(([name, over], i) => {

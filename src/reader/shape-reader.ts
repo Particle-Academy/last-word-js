@@ -110,7 +110,8 @@ function fromVml(node: XmlNode): ReadShape {
   const geometry = VML_SHAPES.get(node.name)!;
   const css = cssOf(at(node, "style") ?? "");
 
-  let size = [css.get("width"), css.get("height")].map(points);
+  // A negative size is none.
+  let size = [css.get("width"), css.get("height")].map((value) => points(value)).map((pt) => (pt !== null && pt < 0 ? null : pt));
   if (geometry === "line") {
     const [from, to] = [at(node, "from"), at(node, "to")].map((point) => (point || "0,0").split(",", 2));
     size = [0, 1].map((i) => {
@@ -132,10 +133,17 @@ function fromVml(node: XmlNode): ReadShape {
   if (css.get("position")?.toLowerCase() === "absolute") shape.anchor = vmlAnchor(node, css, notes);
 
   const content = el(el(node, "textbox"), "txbxContent") ?? null;
-  if (content !== null && Shapes.isLine(shape)) delete shape.geometry;
+  if (content !== null && Shapes.isLine(shape)) asBox(shape);
   const alt = at(node, "alt");
   if (alt) shape.alt = alt;
   return { shape, content, notes };
+}
+
+/** A line that holds a text box, as the rectangle it has to be: a line holds no text, and only a line may be 0 across. */
+export function asBox(shape: ShapeBlock): void {
+  delete shape.geometry;
+  shape.widthPx = shape.widthPx || 1;
+  shape.heightPx = shape.heightPx || 1;
 }
 
 function vmlAnchor(node: XmlNode, css: Map<string, string>, notes: Kind[]): DrawingAnchor {
@@ -342,7 +350,7 @@ function points(value: string | undefined): number | null {
 }
 
 /** An integer of at most 15 digits, or null. */
-function digits(value: string | undefined, signed = false): number | null {
+export function digits(value: string | undefined, signed = false): number | null {
   const text = (value ?? "").trim();
   return (signed ? /^-?\d{1,15}$/ : /^\d{1,15}$/).test(text) ? Number(text) : null;
 }

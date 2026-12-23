@@ -28,6 +28,7 @@
  * damaged container raises a plain `Error` naming what was wrong.
  */
 
+import { append } from "../util";
 import { UnsupportedFormatException } from "../exceptions";
 import type { Block, Doc } from "../schema/types";
 import { CompoundFile } from "./doc/compound-file";
@@ -193,7 +194,7 @@ export class DocReader {
 
   private flushLists(): void {
     if (this.listEntries.length > 0) {
-      this.blocks.push(...Structure.lists(this.listEntries));
+      append(this.blocks, Structure.lists(this.listEntries));
       this.listEntries = [];
     }
   }

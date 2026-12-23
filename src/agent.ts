@@ -27,8 +27,9 @@ import { Comments } from "./schema/comments";
 import { Revisions } from "./schema/revisions";
 import { Shapes } from "./schema/shapes";
 import { columnCount } from "./schema/columns";
-import { isPlainObject } from "./util";
+import { asText, isPlainObject } from "./util";
 import type { Doc, RepairResult, ValidationError, WriteResult } from "./schema/types";
+import { nestingError } from "./schema/nesting";
 import { Validator } from "./schema/validator";
 import { DocxWriter } from "./writer/docx-writer";
 import { allRuns, foldCase, mapRuns } from "./schema/run-walk";
@@ -175,8 +176,14 @@ function readOptions(options: ReadOptions = {}): ReadOptions {
   return { refuseTrackedChanges, preserveTrackedChanges };
 }
 
-/** The document a supported file holds, read by the reader its content calls for. */
+/** The document a supported file holds, read by the reader its content calls for; refused when it nests too deeply to be written. */
 function readAny(bytes: Uint8Array, options: ReadOptions): Doc {
+  const doc = readFormat(bytes, options);
+  if (nestingError(doc, true) !== null) throw new Error("The document nests its content too deeply to read.");
+  return doc;
+}
+
+function readFormat(bytes: Uint8Array, options: ReadOptions): Doc {
   const format = detectFormat(bytes);
   switch (format) {
     case Format.DOCX:
@@ -230,6 +237,8 @@ export const Agent = {
     if (errors.length === 0) {
       return { ok: true, schema: doc, errors: [] };
     }
+    // No repair can say which blocks to give up, and repair walks the document.
+    if (errors.some((e) => e.code === "nesting_too_deep")) return { ok: false, schema: doc, errors };
     const repairer = new Repairer();
     const repaired = repairer.repair(doc) as Doc;
     const remaining = validator.validate(repaired);
@@ -370,7 +379,7 @@ export const Agent = {
 
   /** Plain-text summary of a doc: title, block counts by type, word count. */
   describe(doc: Any): string {
-    const title = String(doc?.title ?? "Untitled");
+    const title = asText(doc?.title ?? "Untitled");
     const blocks: Any[] = Array.isArray(doc?.blocks) ? doc.blocks : [];
 
 
@@ -384,7 +393,7 @@ export const Agent = {
     const columns = stretches.map((s) => columnCount((s.doc.page as Any)?.columns));
     const columnBreaks = blocks.filter((b) => b?.type === "columnBreak").length;
     const continuous = blocks.filter((b) => b?.type === "pageBreak" && b.page?.start === "continuous").length;
-    if (Math.max(...columns) > 1 || columnBreaks > 0 || continuous > 0) {
+    if (columns.some((n) => n > 1) || columnBreaks > 0 || continuous > 0) {
       lines.push(`Columns: ${columns.join(", ")} (by stretch); column breaks: ${columnBreaks}; continuous breaks: ${continuous}`);
     }
     lines.push(`Blocks: ${blocks.length}`);
@@ -539,7 +548,7 @@ export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind 
 function kindCounts(blocks: Any[]): string {
   const counts = new Map<string, number>();
   for (const block of blocks) {
-    const type = String(block?.type ?? "unknown");
+    const type = asText(block?.type ?? "unknown");
     counts.set(type, (counts.get(type) ?? 0) + 1);
   }
   return [...counts].map(([type, n]) => `${n} ${type}`).join(", ");

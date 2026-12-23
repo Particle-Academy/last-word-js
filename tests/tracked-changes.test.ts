@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { Agent, Revisions, TrackedChangesRefused, unzipSync } from "../src";
+import { Agent, DocxWriter, Revisions, TrackedChangesRefused, unzipSync } from "../src";
+import { parseDom } from "../src/reader/odt/xml-dom";
+import { isWellFormed } from "../src/reader/well-formed";
 import { PHP_READY, askPhp, sameFiles, sameReads, sameVerdicts } from "./support/php-engine";
 import { docx, p, run, t, words } from "./support/docx";
 
@@ -152,6 +154,70 @@ describe("tracked changes in the model", () => {
     const chain = Agent.read(WORD["deleted marks in a chain, into a heading and into a list"]!) as Any;
     expect(chain.blocks.map((b: Any) => b.type)).toEqual(["heading", "list", "paragraph"]);
     expect(texts(chain.blocks)).toEqual(["abhead", "citem", "lasttail"]);
+  });
+
+  it("keeps a footnote's move ranges out of the body's", () => {
+    const back = Agent.read(
+      docx(
+        p('<w:moveFromRangeStart w:id="1" w:name="body"/>' + run('<w:footnoteReference w:id="2"/>') + `<w:moveFrom ${a}>${run(t("text"))}</w:moveFrom><w:moveFromRangeEnd w:id="1"/>`) + p(to("body", "text")),
+        {
+          // Opens a range of its own under the body's id, and never closes another.
+          "word/footnotes.xml": `<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="2">${p('<w:moveFromRangeStart w:id="1" w:name="note"/><w:moveFromRangeEnd w:id="1"/><w:moveFromRangeStart w:id="3" w:name="note"/>' + run(t("n")))}</w:footnote></w:footnotes>`,
+        },
+        [["f", "footnotes", "footnotes.xml"]],
+      ),
+      KEEP,
+    ) as Any;
+    expect(back.blocks[0].runs[1]).toMatchObject({ text: "text", revision: { moveFrom: { name: "body" } } });
+    expect(back.blocks[1].runs[0].revision.moveTo.name).toBe("body");
+  });
+
+  it("names a move by the range opened last, a reused id included", () => {
+    const open = (id: number, name: string): string => `<w:moveFromRangeStart w:id="${id}" w:name="${name}"/>`;
+    const close = (id: number): string => `<w:moveFromRangeEnd w:id="${id}"/>`;
+    const moved = (s: string): string => `<w:moveFrom ${a}>${run(t(s))}</w:moveFrom>`;
+    const back = Agent.read(
+      docx(p(open(1, "one") + open(2, "two") + open(1, "again") + moved("a") + close(1) + moved("b") + close(2)) + p(to("again", "a")) + p(to("two", "b"))),
+      KEEP,
+    ) as Any;
+    expect(back.blocks[0].runs.map((x: Any) => x.revision.moveFrom?.name)).toEqual(["again", "two"]);
+  });
+
+  it("reads text that was inserted and then moved away as inserted and deleted", () => {
+    const back = Agent.read(docx(p(ins(from("m", "x"))) + p(to("m", "x"))), KEEP) as Any;
+    expect(Agent.validate(back)).toEqual([]);
+    expect(Object.keys(back.blocks[0].runs[0].revision)).toEqual(["insert", "delete"]);
+    expect(Object.keys(back.blocks[1].runs[0].revision)).toEqual(["insert"]);
+  });
+
+  it("holds the borders before a change to the rules every border has", () => {
+    const doc = (borders: Any): Any => ({ blocks: [para(["x"], { revision: { format: by("f", { from: { borders } }) } })] });
+    const live = 'x"/></w:pBdr></w:pPr></w:pPrChange></w:pPr><w:r><w:fldChar w:fldCharType="begin"/></w:r>';
+    for (const borders of [{ top: { style: live } }, { top: { style: 1 } }, { left: { width: 0 } }, { right: { color: "red" } }, { bottom: "single" }, [], "x", null]) {
+      expect(Agent.validate(doc(borders)).map((e) => [e.path, e.message, e.code])).toEqual([["/blocks/0/revision/format/from", "from.borders is not a valid borders", "revision_from_invalid"]]);
+      expect(() => Agent.toBytes(doc(borders))).toThrow();
+      const { ok, schema, errors } = Agent.validateAndRepair(doc(borders)) as Any;
+      expect(ok).toBe(true);
+      expect(errors).toEqual([{ path: "/blocks/0/revision/format/from/borders", message: "dropped a from key that is not valid formatting" }]);
+      expect(schema.blocks[0].revision.format.from).toEqual({});
+    }
+    const good = { top: { style: "double", width: 1.5, color: "#A1B2C3" }, left: {} };
+    expect(Agent.validate(doc(good))).toEqual([]);
+    // Past validation, the markup is still closed.
+    const raw = new TextDecoder().decode(unzipSync(new DocxWriter().toBytes(doc({ top: { style: live } })))["word/document.xml"]);
+    expect(raw).not.toContain("<w:fldChar");
+    expect(raw).toContain('w:val="x&quot;/&gt;');
+  });
+
+  it("puts a footnote's number after all of its first paragraph's properties", () => {
+    const note = { text: "", footnote: { blocks: [para(["n"], { align: "center", revision: { format: by("f", { from: { align: "right" } }) } })] } };
+    const doc: Any = { blocks: [para(["x", note])] };
+    const bytes = Agent.toBytes(doc);
+    const footnotes = new TextDecoder().decode(unzipSync(bytes)["word/footnotes.xml"]);
+    expect(isWellFormed(footnotes) && parseDom(footnotes)).toBeTruthy();
+    expect(footnotes).toContain('<w:jc w:val="right"/></w:pPr></w:pPrChange></w:pPr><w:r><w:rPr><w:rStyle w:val="FootnoteReference"/>');
+    const back = Agent.read(bytes, KEEP) as Any;
+    expect(back.blocks[0].runs[1].footnote.blocks[0]).toMatchObject({ align: "center", runs: [{ text: "n" }], revision: { format: { from: { align: "right" } } } });
   });
 
   it("drops an old format the model does not take, so what is read validates", () => {

@@ -1,4 +1,4 @@
-import { clone, isNumeric, isPlainObject, phpRound, phpTruthy } from "../util";
+import { append, asText, clone, isNumeric, isPlainObject, phpRound, phpTruthy } from "../util";
 import { Schema } from "./schema";
 import type { ValidationError } from "./types";
 import { Validator, hasFootnote, needsNewPage, validateChart } from "./validator";
@@ -113,7 +113,7 @@ export class Repairer {
     const doc: Any = isPlainObject(docInput) ? clone(docInput) : {};
 
     if (doc.title !== undefined && typeof doc.title !== "string") {
-      doc.title = String(doc.title);
+      doc.title = asText(doc.title);
     }
     let out: Any = doc;
     if ("meta" in doc) out = this.repairMeta(doc);
@@ -180,8 +180,8 @@ export class Repairer {
       return null;
     }
     if (!("levels" in block)) return { type: "toc" };
-    const n = Number(block.levels);
-    if (!isNumeric(block.levels) || !Number.isInteger(n)) {
+    const n = isNumeric(block.levels) ? Number(block.levels) : NaN;
+    if (!Number.isInteger(n)) {
       this.notes.push({ path: `${path}/levels`, message: "dropped toc levels that are not a whole number" });
       return { type: "toc" };
     }
@@ -454,7 +454,7 @@ export class Repairer {
     const out: Record<string, unknown>[] = [];
     blocks.forEach((block: Any, i: number) => {
       if (isPlainObject(block) && block.type === "shape") {
-        out.push(...this.repairShape(block, `${path}/${i}`));
+        append(out, this.repairShape(block, `${path}/${i}`));
         return;
       }
       const repaired = this.repairBlock(block, `${path}/${i}`);
@@ -479,7 +479,7 @@ export class Repairer {
       }
       this.notes.push({
         path: `${path}/type`,
-        message: `Dropped block with unknown type \`${String(block.type)}\` during repair.`,
+        message: `Dropped block with unknown type \`${asText(block.type)}\` during repair.`,
       });
       return null;
     }
@@ -510,7 +510,7 @@ export class Repairer {
         break;
 
       case "code":
-        block.text = typeof block.text === "string" ? block.text : String(block.text ?? "");
+        block.text = asText(block.text);
         if (block.language !== undefined && typeof block.language !== "string") delete block.language;
         break;
 
@@ -666,10 +666,10 @@ export class Repairer {
       }
       if (!isPlainObject(run)) continue;
       if (hasFootnote(run)) {
-        out.push(...this.repairFootnoteRun(run, `${path}/${i}`));
+        append(out, this.repairFootnoteRun(run, `${path}/${i}`));
         continue;
       }
-      if (typeof run.text !== "string") run.text = String(run.text ?? "");
+      run.text = asText(run.text);
       for (const flag of ["bold", "italic", "underline", "strike", "code"] as const) {
         if (run[flag] !== undefined && typeof run[flag] !== "boolean") run[flag] = Boolean(run[flag]);
       }
@@ -714,7 +714,7 @@ export class Repairer {
       this.context = "body";
       try {
         for (const moved of this.repairFootnoteRun({ text: "", footnote: note }, path)) {
-          this.boxSpill.push(...(moved.footnote as Any).blocks);
+          append(this.boxSpill, (moved.footnote as Any).blocks);
           this.notes.push({ path: `${path}/footnote`, message: "moved a footnote's text after the text box: a text box cannot hold a footnote" });
         }
       } finally {

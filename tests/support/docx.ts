@@ -13,8 +13,8 @@ const REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships
 const encode = (s: string): Uint8Array => new TextEncoder().encode(s);
 
 /** `parts` are further parts, by name; `rels` the document's own, as [id, type, target, external?]. */
-export function docx(body: string, parts: Record<string, string> = {}, rels: [string, string, string, boolean?][] = []): Uint8Array {
-  const files: Record<string, string> = {
+export function docx(body: string, parts: Record<string, string | Uint8Array> = {}, rels: [string, string, string, boolean?][] = []): Uint8Array {
+  const files: Record<string, string | Uint8Array> = {
     "[Content_Types].xml":
       `<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>` +
       `<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`,
@@ -26,7 +26,7 @@ export function docx(body: string, parts: Record<string, string> = {}, rels: [st
       `</Relationships>`,
     ...parts,
   };
-  return zipSync(Object.entries(files).map(([name, xml]) => ({ name, data: encode(xml) })));
+  return zipSync(Object.entries(files).map(([name, xml]) => ({ name, data: typeof xml === "string" ? encode(xml) : xml })));
 }
 
 export const run = (inner: string, rPr = ""): string => `<w:r>${rPr ? `<w:rPr>${rPr}</w:rPr>` : ""}${inner}</w:r>`;

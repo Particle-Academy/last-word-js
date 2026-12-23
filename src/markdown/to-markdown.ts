@@ -7,6 +7,7 @@
  * dropped. Everything else round-trips through `fromMarkdown`.
  */
 
+import { append } from "../util";
 import type { Block, Doc, ListItem, Run } from "../schema/types";
 import { Revisions } from "../schema/revisions";
 import { chartNum, chartSpec } from "../helpers/chart";
@@ -77,7 +78,7 @@ function listToMarkdown(items: ListItem[], ordered: boolean, depth: number): str
     const marker = ordered ? `${i + 1}. ` : "- ";
     lines.push(indent + marker + inline(item.runs ?? []).replace(/\n/g, " "));
     if (item.children && item.children.length > 0) {
-      lines.push(...listToMarkdown(item.children, ordered, depth + 1));
+      append(lines, listToMarkdown(item.children, ordered, depth + 1));
     }
   });
   return lines;
@@ -86,7 +87,7 @@ function listToMarkdown(items: ListItem[], ordered: boolean, depth: number): str
 function tableToMarkdown(block: Any): string {
   const rows: Any[] = block.rows ?? [];
   if (rows.length === 0) return "";
-  const cols = Math.max(1, ...rows.map((r: Any) => (Array.isArray(r?.cells) ? r.cells.length : 0)));
+  const cols = rows.reduce((most: number, r: Any) => Math.max(most, Array.isArray(r?.cells) ? r.cells.length : 0), 1);
 
   const lineOf = (row: Any): string => {
     const cells: Any[] = Array.isArray(row?.cells) ? row.cells : [];

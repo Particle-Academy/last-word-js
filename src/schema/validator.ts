@@ -1,84 +1,18 @@
-import { isPlainObject, phpRound } from "../util";
+import { append, isPlainObject, phpRound } from "../util";
 import { Schema, type Stretch } from "./schema";
 import type { ValidationError } from "./types";
 import { columnCount, columnsFit, isFiniteNumber, textTwips, textWidth } from "./columns";
 import { SUPPORTED_CHART_TYPES, pointValue } from "../helpers/chart";
-import { allRuns, foldCase, type RunWhere } from "./run-walk";
+import { MAX_WALK_DEPTH, allRuns, foldCase, type RunWhere } from "./run-walk";
 import { Comments } from "./comments";
 import { Revisions } from "./revisions";
+import { BORDER_STYLES, BOX_EDGES, HEX, TABLE_EDGES, checkBoolean, checkBorders, checkBoxSides, checkEnum, checkHex, checkNumber, err, isNum } from "./checks";
 import { Shapes } from "./shapes";
+import { nestingError } from "./nesting";
 import { IMAGE_PREFIX, NamedImages } from "../writer/named-images";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
-
-function err(path: string, message: string): ValidationError {
-  return { path, message };
-}
-
-const HEX = /^#[0-9a-fA-F]{6}$/;
-const BORDER_STYLES = ["single", "double", "dashed", "dotted", "none"];
-const BOX_EDGES = ["top", "right", "bottom", "left"];
-const TABLE_EDGES = [...BOX_EDGES, "insideH", "insideV"];
-
-function isNum(v: Any): boolean {
-  return typeof v === "number" && Number.isFinite(v);
-}
-
-/** A finite number, or absent. */
-function checkNumber(value: Any, path: string, label: string, positive = false): ValidationError[] {
-  if (value === undefined) return [];
-  if (!isNum(value) || (positive && value <= 0)) {
-    return [err(path, `${label} must be a ${positive ? "positive " : ""}number of points.`)];
-  }
-  return [];
-}
-
-function checkBoolean(value: Any, path: string, label: string): ValidationError[] {
-  return value === undefined || typeof value === "boolean" ? [] : [err(path, `${label} must be a boolean.`)];
-}
-
-function checkHex(value: Any, path: string, label: string): ValidationError[] {
-  return value === undefined || (typeof value === "string" && HEX.test(value))
-    ? []
-    : [err(path, `${label} must be a #RRGGBB hex string.`)];
-}
-
-function checkEnum(value: Any, path: string, label: string, allowed: string[]): ValidationError[] {
-  return value === undefined || (typeof value === "string" && allowed.includes(value))
-    ? []
-    : [err(path, `${label} must be one of ${allowed.join(", ")}.`)];
-}
-
-/** `{ top?, right?, bottom?, left? }` of points. */
-function checkBoxSides(value: Any, path: string, label: string): ValidationError[] {
-  if (value === undefined) return [];
-  if (!isPlainObject(value)) return [err(path, `${label} must be an object of sides in points.`)];
-  const errors: ValidationError[] = [];
-  for (const side of BOX_EDGES) {
-    errors.push(...checkNumber(value[side], `${path}/${side}`, `\`${side}\``));
-  }
-  return errors;
-}
-
-function checkBorders(value: Any, path: string, label: string, edges: string[]): ValidationError[] {
-  if (value === undefined) return [];
-  if (!isPlainObject(value)) return [err(path, `${label} must be an object keyed by edge.`)];
-  const errors: ValidationError[] = [];
-  for (const edge of edges) {
-    const border = value[edge];
-    if (border === undefined) continue;
-    const edgePath = `${path}/${edge}`;
-    if (!isPlainObject(border)) {
-      errors.push(err(edgePath, "A border must be an object (`{ style?, width?, color? }`)."));
-      continue;
-    }
-    errors.push(...checkEnum(border.style, `${edgePath}/style`, "Border `style`", BORDER_STYLES));
-    errors.push(...checkNumber(border.width, `${edgePath}/width`, "Border `width`", true));
-    errors.push(...checkHex(border.color, `${edgePath}/color`, "Border `color`"));
-  }
-  return errors;
-}
 
 /**
  * The properties every paragraph-shaped block accepts.
@@ -163,7 +97,7 @@ export function validateChart(block: Any, path: string): ValidationError[] {
     if (present(one.name) && typeof one.name !== "string" && !isNum(one.name)) {
       errors.push(err(`${serPath}/name`, "Series `name` must be a string."));
     }
-    errors.push(...checkHexPresent(isPlainObject(one.itemStyle) ? one.itemStyle.color : undefined, `${serPath}/itemStyle/color`, "Series colour"));
+    append(errors, checkHexPresent(isPlainObject(one.itemStyle) ? one.itemStyle.color : undefined, `${serPath}/itemStyle/color`, "Series colour"));
 
     const data = one.data;
     if (!Array.isArray(data)) {
@@ -179,7 +113,7 @@ export function validateChart(block: Any, path: string): ValidationError[] {
         return;
       }
       if (isPlainObject(point)) {
-        errors.push(...checkHexPresent(isPlainObject(point.itemStyle) ? point.itemStyle.color : undefined, `${serPath}/data/${p}/itemStyle/color`, "Point colour"));
+        append(errors, checkHexPresent(isPlainObject(point.itemStyle) ? point.itemStyle.color : undefined, `${serPath}/data/${p}/itemStyle/color`, "Point colour"));
       }
     });
   });
@@ -195,7 +129,7 @@ export function validateChart(block: Any, path: string): ValidationError[] {
       errors.push(err(`${optPath}/${key}`, `\`${key}\` must be an object ({type, data, name}).`));
       continue;
     }
-    if (present(axis.type)) errors.push(...checkEnum(axis.type, `${optPath}/${key}/type`, `\`${key}.type\``, ["category", "value"]));
+    if (present(axis.type)) append(errors, checkEnum(axis.type, `${optPath}/${key}/type`, `\`${key}.type\``, ["category", "value"]));
     if (present(axis.data) && !Array.isArray(axis.data)) {
       errors.push(err(`${optPath}/${key}/data`, `\`${key}.data\` must be a list of category labels.`));
     }
@@ -209,7 +143,7 @@ export function validateChart(block: Any, path: string): ValidationError[] {
     if (!Array.isArray(color)) {
       errors.push(err(`${optPath}/color`, "`option.color` must be a list of #RRGGBB colours."));
     } else {
-      color.forEach((c: Any, i: number) => errors.push(...checkHexPresent(c, `${optPath}/color/${i}`, "Palette colour")));
+      color.forEach((c: Any, i: number) => append(errors, checkHexPresent(c, `${optPath}/color/${i}`, "Palette colour")));
     }
   }
 
@@ -220,9 +154,6 @@ export function validateChart(block: Any, path: string): ValidationError[] {
 function checkHexPresent(value: Any, path: string, label: string): ValidationError[] {
   return value === null ? [] : checkHex(value, path, label);
 }
-
-/** How deep the footnote refusal walk goes, as PHP's `Portable::MAX_DEPTH`. */
-const MAX_DEPTH = 64;
 
 /** A `{blocks}` band's image limits: PHP `TemplateSection::MEDIA_LIMIT` and `MEDIA_TOTAL_LIMIT`. */
 const BAND_MEDIA_LIMIT = 16777216;
@@ -288,6 +219,10 @@ export class Validator {
       return [err("/", "Doc must be a JSON object with a `blocks` array.")];
     }
 
+    // Before anything walks it: every other rule may then recurse.
+    const deep = nestingError(doc, false);
+    if (deep !== null) return [deep];
+
     this.views = new Map(Schema.stretches(doc).flatMap((s) => (s.break === null ? [] : [[s.break, s.doc.page as Any] as const])));
 
     if (doc.sections !== undefined) {
@@ -319,13 +254,13 @@ export class Validator {
     if (doc.defaultFont !== undefined && typeof doc.defaultFont !== "string") {
       errors.push(err("/defaultFont", "Doc `defaultFont` must be a font family name."));
     }
-    errors.push(...checkNumber(doc.defaultSize, "/defaultSize", "Doc `defaultSize`", true));
+    append(errors, checkNumber(doc.defaultSize, "/defaultSize", "Doc `defaultSize`", true));
 
     if (doc.page !== undefined) {
       if (!isPlainObject(doc.page)) {
         errors.push(err("/page", "Doc `page` must be an object (`{ size?, orientation?, margins? }`)."));
       } else {
-        errors.push(...this.validatePage(doc.page, doc.page, "/page"));
+        append(errors, this.validatePage(doc.page, doc.page, "/page"));
       }
     }
 
@@ -334,28 +269,29 @@ export class Validator {
     } else if (!Array.isArray(doc.blocks)) {
       errors.push(err("/blocks", "Doc blocks must be a JSON array."));
     } else {
-      errors.push(...Comments.validate(doc));
+      append(errors, Comments.validate(doc));
       let i = 0;
       for (const stretch of Schema.stretches(doc)) {
         if (stretch.break !== null) {
           i = stretch.break + 1;
-          errors.push(...this.validateInheritedColumns(stretch, doc));
+          append(errors, this.validateInheritedColumns(stretch, doc));
         }
         const count = columnCount((stretch.doc.page as Any)?.columns);
         for (const _ of stretch.blocks) this.columnsAt.set(i++, count);
       }
       doc.blocks.forEach((block: Any, n: number) => {
-        errors.push(...this.validateBlock(block, `/blocks/${n}`));
+        append(errors, this.validateBlock(block, `/blocks/${n}`));
       });
       this.validateBookmarks(doc, errors);
       const shapes = Shapes.count(doc.blocks);
       if (shapes > Shapes.MAX_SHAPES) {
         errors.push({ ...err("/blocks", `a document holds at most ${Shapes.MAX_SHAPES} shapes and text boxes (found ${shapes})`), code: "shape_count_exceeded" });
       }
-      errors.push(...Revisions.validate(doc));
+      append(errors, Revisions.validate(doc));
     }
 
-    return errors;
+    const nested = errors.length === 0 ? nestingError(doc, true) : null;
+    return nested !== null ? [nested] : errors;
   }
 
   /**
@@ -541,9 +477,9 @@ export class Validator {
   /** A page object, wherever it sits: the document's or a break's. `view` is that stretch's whole page. */
   private validatePage(page: Any, view: Any, at: string): ValidationError[] {
     const errors: ValidationError[] = [];
-    errors.push(...checkEnum(page.size, `${at}/size`, "Page `size`", ["letter", "legal", "a4"]));
-    errors.push(...checkEnum(page.orientation, `${at}/orientation`, "Page `orientation`", ["portrait", "landscape"]));
-    errors.push(...checkBoxSides(page.margins, `${at}/margins`, "Page `margins`"));
+    append(errors, checkEnum(page.size, `${at}/size`, "Page `size`", ["letter", "legal", "a4"]));
+    append(errors, checkEnum(page.orientation, `${at}/orientation`, "Page `orientation`", ["portrait", "landscape"]));
+    append(errors, checkBoxSides(page.margins, `${at}/margins`, "Page `margins`"));
     const margins = page.margins;
     for (const distance of ["header", "footer"] as const) {
       const value = isPlainObject(margins) ? (margins as Any)[distance] : undefined;
@@ -564,7 +500,7 @@ export class Validator {
         continue;
       }
       if (Object.prototype.hasOwnProperty.call(band, "blocks")) {
-        errors.push(...this.validateBlocksBand(band as Any, kind, at));
+        append(errors, this.validateBlocksBand(band as Any, kind, at));
         continue;
       }
       for (const slot of ["left", "center", "right"]) {
@@ -573,7 +509,7 @@ export class Validator {
         }
       }
       const size = (band as Any).size;
-      if (size !== undefined && !(typeof size === "number" && size > 0)) {
+      if (size !== undefined && !(isNum(size) && size > 0)) {
         errors.push(err(`${at}/${kind}/size`, `Page \`${kind}.size\` must be a positive number of points.`));
       }
       const color = (band as Any).color;
@@ -581,12 +517,12 @@ export class Validator {
         errors.push(err(`${at}/${kind}/color`, `Page \`${kind}.color\` must be #RRGGBB.`));
       }
     }
-    errors.push(...this.validatePageDecoration(page, view, at));
+    append(errors, this.validatePageDecoration(page, view, at));
     if (at === "/page" && "start" in page) {
       const message = "start says how a break's stretch begins: put it on a pageBreak's page, not the document's";
       errors.push({ ...err("/page/start", message), code: "section_start_invalid" });
     }
-    if ("columns" in page) errors.push(...this.validateColumns(page.columns, { page: view }, `${at}/columns`));
+    if ("columns" in page) append(errors, this.validateColumns(page.columns, { page: view }, `${at}/columns`));
     return errors;
   }
 
@@ -618,7 +554,7 @@ export class Validator {
         if (isPlainObject(block) && (Schema.BAND_REFUSED_TYPES as readonly string[]).includes((block as Any).type)) {
           return; // refused below; its own rules are beside the point
         }
-        errors.push(...this.validateBlock(block, `${path}/${i}`));
+        append(errors, this.validateBlock(block, `${path}/${i}`));
       });
     } finally {
       this.context = outer;
@@ -628,7 +564,7 @@ export class Validator {
   }
 
   private validateBandContent(blocks: Any[], path: string, errors: ValidationError[], depth = 0): void {
-    if (depth > MAX_DEPTH) return;
+    if (depth > MAX_WALK_DEPTH) return;
     blocks.forEach((block: Any, i: number) => {
       if (!isPlainObject(block)) return;
       const at = `${path}/${i}`;
@@ -709,7 +645,7 @@ export class Validator {
         }
       }
     }
-    errors.push(...this.validatePage(rest, this.views.get(Number(path.slice("/blocks/".length))) ?? rest, `${path}/page`));
+    append(errors, this.validatePage(rest, this.views.get(Number(path.slice("/blocks/".length))) ?? rest, `${path}/page`));
     return errors;
   }
 
@@ -730,15 +666,15 @@ export class Validator {
         if (!Number.isInteger(block.level) || block.level < 1 || block.level > Schema.MAX_HEADING_LEVEL) {
           errors.push(err(`${path}/level`, `Heading level must be an integer between 1 and ${Schema.MAX_HEADING_LEVEL}.`));
         }
-        errors.push(...this.validateRuns(block.runs, `${path}/runs`));
-        errors.push(...this.validateAlign(block, path));
-        errors.push(...checkParagraphProps(block, path));
+        append(errors, this.validateRuns(block.runs, `${path}/runs`));
+        append(errors, this.validateAlign(block, path));
+        append(errors, checkParagraphProps(block, path));
         break;
 
       case "paragraph":
-        errors.push(...this.validateRuns(block.runs, `${path}/runs`));
-        errors.push(...this.validateAlign(block, path));
-        errors.push(...checkParagraphProps(block, path));
+        append(errors, this.validateRuns(block.runs, `${path}/runs`));
+        append(errors, this.validateAlign(block, path));
+        append(errors, checkParagraphProps(block, path));
         break;
 
       case "list":
@@ -749,15 +685,15 @@ export class Validator {
           errors.push(err(`${path}/items`, "List must have an `items` array."));
         } else {
           block.items.forEach((item: Any, i: number) => {
-            errors.push(...this.validateListItem(item, `${path}/items/${i}`));
+            append(errors, this.validateListItem(item, `${path}/items/${i}`));
           });
         }
         break;
 
       case "table":
-        errors.push(...checkEnum(block.align, `${path}/align`, "Table `align`", ["left", "center", "right"]));
-        errors.push(...checkBorders(block.borders, `${path}/borders`, "Table `borders`", TABLE_EDGES));
-        errors.push(...checkBoxSides(block.cellPadding, `${path}/cellPadding`, "Table `cellPadding`"));
+        append(errors, checkEnum(block.align, `${path}/align`, "Table `align`", ["left", "center", "right"]));
+        append(errors, checkBorders(block.borders, `${path}/borders`, "Table `borders`", TABLE_EDGES));
+        append(errors, checkBoxSides(block.cellPadding, `${path}/cellPadding`, "Table `cellPadding`"));
         if (block.width !== undefined && (!isNum(block.width) || block.width <= 0 || block.width > 100)) {
           errors.push(err(`${path}/width`, "Table `width` must be a percentage of the text column, above 0 and at most 100."));
         }
@@ -794,10 +730,10 @@ export class Validator {
                 errors.push(err(cellPath, "Each table cell must be a JSON object with a `blocks` array."));
                 return;
               }
-              errors.push(...checkHex(cell.shading, `${cellPath}/shading`, "Cell `shading`"));
-              errors.push(...checkBorders(cell.borders, `${cellPath}/borders`, "Cell `borders`", BOX_EDGES));
-              errors.push(...checkBoxSides(cell.padding, `${cellPath}/padding`, "Cell `padding`"));
-              errors.push(...checkEnum(cell.valign, `${cellPath}/valign`, "Cell `valign`", ["top", "center", "bottom"]));
+              append(errors, checkHex(cell.shading, `${cellPath}/shading`, "Cell `shading`"));
+              append(errors, checkBorders(cell.borders, `${cellPath}/borders`, "Cell `borders`", BOX_EDGES));
+              append(errors, checkBoxSides(cell.padding, `${cellPath}/padding`, "Cell `padding`"));
+              append(errors, checkEnum(cell.valign, `${cellPath}/valign`, "Cell `valign`", ["top", "center", "bottom"]));
               for (const span of ["colSpan", "rowSpan"] as const) {
                 if (cell[span] !== undefined && (!Number.isInteger(cell[span]) || cell[span] < 1)) {
                   errors.push(err(`${cellPath}/${span}`, `Cell \`${span}\` must be an integer of 1 or more.`));
@@ -810,7 +746,7 @@ export class Validator {
                 return;
               }
               cell.blocks.forEach((b: Any, i: number) => {
-                errors.push(...this.validateBlock(b, `${cellPath}/blocks/${i}`));
+                append(errors, this.validateBlock(b, `${cellPath}/blocks/${i}`));
               });
             });
           });
@@ -831,7 +767,7 @@ export class Validator {
           errors.push(err(`${path}/blocks`, "Quote must have a `blocks` array."));
         } else {
           block.blocks.forEach((b: Any, i: number) => {
-            errors.push(...this.validateBlock(b, `${path}/blocks/${i}`));
+            append(errors, this.validateBlock(b, `${path}/blocks/${i}`));
           });
         }
         break;
@@ -849,7 +785,7 @@ export class Validator {
           errors.push(err(`${path}/src`, "Image `src` must be a data:image/png or data:image/jpeg data URL."));
         }
         for (const key of ["widthPx", "heightPx"] as const) {
-          if (block[key] !== undefined && (typeof block[key] !== "number" || !(block[key] > 0))) {
+          if (block[key] !== undefined && (!isNum(block[key]) || block[key] <= 0)) {
             errors.push(err(`${path}/${key}`, `Image \`${key}\` must be a positive number.`));
           }
         }
@@ -859,23 +795,23 @@ export class Validator {
         break;
 
       case "chart":
-        errors.push(...validateChart(block, path));
+        append(errors, validateChart(block, path));
         break;
 
       case "pageBreak":
-        errors.push(...this.validatePageBreak(block, path));
+        append(errors, this.validatePageBreak(block, path));
         break;
 
       case "columnBreak":
-        errors.push(...this.validateColumnBreak(path));
+        append(errors, this.validateColumnBreak(path));
         break;
 
       case "toc":
-        errors.push(...this.validateToc(block, path));
+        append(errors, this.validateToc(block, path));
         break;
 
       case "shape":
-        errors.push(...this.validateShape(block, path));
+        append(errors, this.validateShape(block, path));
         break;
 
       case "hr":
@@ -900,7 +836,7 @@ export class Validator {
     try {
       block.blocks.forEach((child: Any, i: number) => {
         if (Shapes.TEXTBOX_REFUSED_TYPES.includes(child?.type)) return; // refused below
-        errors.push(...this.validateBlock(child, `${path}/blocks/${i}`));
+        append(errors, this.validateBlock(child, `${path}/blocks/${i}`));
       });
     } finally {
       this.context = "body";
@@ -920,7 +856,7 @@ export class Validator {
       return [err(path, "Must be an array of runs (`{ text, bold?, italic?, … }`).")];
     }
     runs.forEach((run: Any, i: number) => {
-      errors.push(...this.validateRun(run, `${path}/${i}`));
+      append(errors, this.validateRun(run, `${path}/${i}`));
     });
     return errors;
   }
@@ -936,9 +872,9 @@ export class Validator {
         err(`${path}/text`, isNote ? 'A footnote run requires `"text": ""` (Word numbers the mark).' : "Run must have a string `text` field."),
       );
     }
-    if (run.bookmark !== undefined) errors.push(...this.validateBookmark(run, path));
-    if (run.field !== undefined) errors.push(...this.validateField(run, path));
-    if (isNote) errors.push(...this.validateFootnote(run, path));
+    if (run.bookmark !== undefined) append(errors, this.validateBookmark(run, path));
+    if (run.field !== undefined) append(errors, this.validateField(run, path));
+    if (isNote) append(errors, this.validateFootnote(run, path));
     for (const flag of ["bold", "italic", "underline", "strike", "code", "smallCaps"] as const) {
       if (run[flag] !== undefined && typeof run[flag] !== "boolean") {
         errors.push(err(`${path}/${flag}`, `Run \`${flag}\` must be a boolean.`));
@@ -950,8 +886,8 @@ export class Validator {
     if (run.font !== undefined && typeof run.font !== "string") {
       errors.push(err(`${path}/font`, "Run `font` must be a font family name."));
     }
-    errors.push(...checkNumber(run.size, `${path}/size`, "Run `size`", true));
-    errors.push(...checkNumber(run.letterSpacing, `${path}/letterSpacing`, "Run `letterSpacing`"));
+    append(errors, checkNumber(run.size, `${path}/size`, "Run `size`", true));
+    append(errors, checkNumber(run.letterSpacing, `${path}/letterSpacing`, "Run `letterSpacing`"));
     for (const key of ["color", "highlight"] as const) {
       if (run[key] !== undefined && (typeof run[key] !== "string" || !/^#[0-9a-fA-F]{6}$/.test(run[key]))) {
         errors.push(err(`${path}/${key}`, `Run \`${key}\` must be a #RRGGBB hex string.`));
@@ -999,7 +935,7 @@ export class Validator {
         if (isPlainObject(block) && (Schema.FOOTNOTE_REFUSED_TYPES as readonly string[]).includes((block as Any).type)) {
           return; // refused below
         }
-        errors.push(...this.validateBlock(block, `${at}/blocks/${i}`));
+        append(errors, this.validateBlock(block, `${at}/blocks/${i}`));
       });
     } finally {
       this.context = outer;
@@ -1009,7 +945,7 @@ export class Validator {
   }
 
   private refuseInFootnote(blocks: Any[], path: string, errors: ValidationError[], depth = 0): void {
-    if (depth > MAX_DEPTH) return;
+    if (depth > MAX_WALK_DEPTH) return;
     blocks.forEach((block: Any, i: number) => {
       if (!isPlainObject(block)) return;
       const at = `${path}/${i}`;
@@ -1039,14 +975,14 @@ export class Validator {
     if (!isPlainObject(item)) {
       return [err(path, "Each list item must be a JSON object with a `runs` array.")];
     }
-    errors.push(...this.validateRuns(item.runs, `${path}/runs`));
-    errors.push(...checkParagraphProps(item, path));
+    append(errors, this.validateRuns(item.runs, `${path}/runs`));
+    append(errors, checkParagraphProps(item, path));
     if (item.children !== undefined) {
       if (!Array.isArray(item.children)) {
         errors.push(err(`${path}/children`, "List item `children` must be an array of list items."));
       } else {
         item.children.forEach((child: Any, i: number) => {
-          errors.push(...this.validateListItem(child, `${path}/children/${i}`));
+          append(errors, this.validateListItem(child, `${path}/children/${i}`));
         });
       }
     }

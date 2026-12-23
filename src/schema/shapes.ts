@@ -1,4 +1,4 @@
-import { isNumeric, isPlainObject } from "../util";
+import { append, isNumeric, isPlainObject } from "../util";
 import { Anchor, has, isNumber, objectOf, plural, unknownKeys } from "./anchor";
 import { MAX_WALK_DEPTH } from "./run-walk";
 import type { ValidationError } from "./types";
@@ -83,12 +83,12 @@ export const Shapes = {
     }
 
     if (has(shape, "fill") && !Shapes.isHex(shape.fill)) bad("/fill", "shape fill must be a #RRGGBB hex string; leave it out for no fill");
-    if (has(shape, "outline")) errors.push(...validateOutline(shape.outline, `${path}/outline`));
+    if (has(shape, "outline")) append(errors, validateOutline(shape.outline, `${path}/outline`));
     for (const flag of ["flipH", "flipV"]) {
       if (has(shape, flag) && typeof shape[flag] !== "boolean") bad(`/${flag}`, `shape ${flag} must be a boolean`);
     }
     if (has(shape, "alt") && typeof shape.alt !== "string") bad("/alt", "alt must be a string when present");
-    if (has(shape, "anchor")) errors.push(...Anchor.validate(shape.anchor, `${path}/anchor`));
+    if (has(shape, "anchor")) append(errors, Anchor.validate(shape.anchor, `${path}/anchor`));
     const hasBlocks = has(shape, "blocks");
     if (hasBlocks && !Array.isArray(shape.blocks)) bad("/blocks", "a text box's blocks must be a list of blocks");
     else if (hasBlocks && isLine) bad("/blocks", "a line holds no text; use a rect (or another area) for a text box", "shape_text_on_line");

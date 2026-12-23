@@ -16,7 +16,8 @@ import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
 import { foldCase } from "../schema/run-walk";
-import { NS_W, branch, readVml, readWsp, type ReadShape } from "./shape-reader";
+import { NS_W, asBox, branch, readVml, readWsp, type ReadShape } from "./shape-reader";
+import { Repeats } from "./repeats";
 import { DocxComments } from "./docx-comments";
 import { MOVE_RANGES, RevisionState, countInto, markDeleted, mayHoldRevisions, revisionElements, unkeptElements } from "./tracked-changes";
 import { TrackedChangesRefused } from "../exceptions";
@@ -24,7 +25,10 @@ import { Revisions } from "../schema/revisions";
 import { Shapes } from "../schema/shapes";
 import { innerTwips } from "../writer/shape-xml";
 import { Schema } from "../schema/schema";
-import { columnCount, columnTextTwips, fitColumns } from "../schema/columns";
+import { HEX, cleanBorders } from "../schema/checks";
+import { append } from "../util";
+import { columnCount, columnTextTwips, fitColumns, textTwips } from "../schema/columns";
+import { nestingError } from "../schema/nesting";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
 import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, readChart } from "./chart-reader";
@@ -41,7 +45,7 @@ interface RelInfo {
 }
 
 /** Named w:highlight values → hex (reader tolerance for Word-authored files). */
-const HIGHLIGHT_NAMES: Record<string, string> = {
+const HIGHLIGHT_NAMES = new Map(Object.entries({
   yellow: "#FFFF00",
   green: "#00FF00",
   cyan: "#00FFFF",
@@ -58,7 +62,7 @@ const HIGHLIGHT_NAMES: Record<string, string> = {
   lightGray: "#D3D3D3",
   black: "#000000",
   white: "#FFFFFF",
-};
+}));
 
 const MONO_FONTS = ["consolas", "courier new", "courier", "menlo", "monaco", "source code pro"];
 
@@ -76,6 +80,15 @@ const CODE_STYLE = /^(CodeBlock|SourceCode|HTMLPreformatted|Code)$/i;
 const QUOTE_STYLE = /^(Quote|IntenseQuote|BlockQuote|Blockquote)$/i;
 
 type UnrepresentedKind = UnrepresentedNote["kind"];
+
+const noteKey = ({ where, kind }: Pick<UnrepresentedNote, "where" | "kind">): string => `${kind}|${where}`;
+
+/** Formatting that must be a colour, and formatting that must be more than nothing, to be in the model. */
+const HEX_KEYS = ["color", "highlight", "shading"];
+const POSITIVE_KEYS = ["size", "lineHeight"];
+
+/** The deepest list level the writer has: a deeper one is read as this one. */
+const MAX_LIST_LEVEL = 5;
 
 /**
  * The deepest `mc:AlternateContent` read as markup inside a paragraph or a run; any deeper
@@ -196,8 +209,8 @@ export class DocxReader {
   constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean } = {}) {}
 
   private parts: Record<string, Uint8Array> = {};
-  private rels: Record<string, RelInfo> = {};
-  private numOrdered: Record<string, boolean> = {};
+  private rels = new Map<string, RelInfo>();
+  private numOrdered = new Map<string, boolean>();
   /** The section's text column in twips: with columns, the narrowest. */
   private contentWidth = 9360;
 
@@ -213,7 +226,7 @@ export class DocxReader {
   private footnotesRoot: XmlNode | null = null;
 
   /** The footnotes part's OWN relationships, which resolve its links and images. */
-  private footnoteRels: Record<string, RelInfo> = {};
+  private footnoteRels = new Map<string, RelInfo>();
 
   /** A footnote's blocks once read, by id: a footnote referenced twice is read once. */
   private footnoteCache = new Map<string, Block[]>();
@@ -237,6 +250,10 @@ export class DocxReader {
   /** A band part once read, by part and model key. */
   private bandCache = new Map<string, Record<string, unknown> | null>();
 
+  /** For `bandId()`: each band's number, and each content's. */
+  private bandIds = new WeakMap<object, number>();
+  private bandContents = new Map<string, number>();
+
   /** How deep the `mc:AlternateContent` being read is nested, in paragraphs and runs. */
   private mcDepth = 0;
 
@@ -256,11 +273,16 @@ export class DocxReader {
   private bookmarksSeen = new Set<string>();
   private bookmarkIds = new Set<string>();
 
+  /** What sections and footnote marks have taken of content the file holds once. */
+  private repeats = new Repeats();
+
   private tocCount = 0;
   private tocScans = 0;
 
   /** What the document holds that the model does not: places, kinds and counts, never text. */
   private unrepresented: UnrepresentedNote[] = [];
+  /** The first report of each kind at each place, for `note()`. */
+  private noted = new Map<string, UnrepresentedNote>();
 
   private sectionPlan: SectionPlan[] = [];
 
@@ -288,7 +310,10 @@ export class DocxReader {
     this.numOrdered = this.loadNumbering();
 
     const docXml = this.partText("word/document.xml");
-    const root = docXml ? parseXml(docXml) : null;
+    const refuse = (): never => {
+      throw new Error("Could not parse word/document.xml.");
+    };
+    const root = docXml ? parseXml(docXml, refuse) : null;
     const body = el(root, "body");
     if (body) this.comments?.index(body); // every range, before any block is read
 
@@ -296,13 +321,17 @@ export class DocxReader {
     // differs from the page before it. Read before any block, so a chart that spans
     // the column -- the writer's default -- reads back without a size.
     this.unrepresented = [];
+    this.noted = new Map();
     this.bookmarksSeen = new Set();
     this.bookmarkIds = new Set();
+    this.repeats = new Repeats();
     this.tocCount = 0;
     this.tocScans = 0;
     this.inBand = false;
     this.bandMediaBytes = 0;
     this.bandCache = new Map();
+    this.bandContents = new Map();
+    this.bandIds = new WeakMap();
     this.mcDepth = 0;
     this.inTextBox = false;
     this.boxSpill = [];
@@ -311,10 +340,12 @@ export class DocxReader {
     this.sectionPlan = [];
     this.sectionCursor = 0;
     this.sectionTargets = { header: {}, footer: {} };
-    const page = this.readPage(sections[0], root);
+    const { page: first, degraded } = fitPage(this.readPage(sections[0], root) ?? {});
+    for (const key of Schema.PAGE_BANDS) if (first[key] !== undefined) this.repeats.take(first[key] as object, true); // its first use: always there
+    const page = Object.keys(first).length > 0 ? first : null;
     this.contentWidth = columnTextTwips(page?.columns, contentWidthOf(sections[0]));
     this.sectionColumns = columnCount(page?.columns);
-    this.planSections(sections, page ?? {});
+    this.planSections(sections, first);
     const doc: Doc = { blocks: body ? this.parseBlocks(body, { topLevel: true }) : [] };
 
     const title = this.readTitle();
@@ -332,19 +363,22 @@ export class DocxReader {
     if (defaults.font !== null) (doc as Any).defaultFont = defaults.font;
     if (defaults.size !== null) (doc as Any).defaultSize = defaults.size;
     // Never document text: locations and counts only, like the exchange report.
-    const dropped = nested + droppedByFirstSection(sections[0]);
-    if (dropped > 0) this.unrepresented.push({ where: "/page", kind: "layout-not-preserved", count: dropped });
+    const dropped = nested + droppedByFirstSection(sections[0], degraded);
+    if (dropped > 0) this.note("/page", "layout-not-preserved", dropped);
     if (this.marksGone) doc.blocks = Revisions.accepted(doc.blocks);
     if (isTracked && this.options.preserveTrackedChanges === true) this.keepRevisions(doc, root!);
     if (isTracked) doc.trackedChanges = { present: true, ...tracked };
-    const review = this.comments?.finish();
+    const review = this.comments?.finish(doc);
     if (review !== undefined) {
+      doc.blocks = review.blocks;
       if (review.comments.length > 0) doc.comments = review.comments;
-      this.unrepresented.push(...review.unrepresented);
+      append(this.unrepresented, review.unrepresented);
     }
     if (this.unrepresented.length > 0) doc.unrepresented = this.unrepresented;
     // A .dotx reads exactly like its .docx twin, and says so.
     if (kind === TEMPLATE) (doc as Any).sourceKind = TEMPLATE;
+    // Every wrapper the writer adds that the file did not have counts: past the limit it could not be read back.
+    if (nestingError(doc, true) !== null) refuse();
 
     return doc;
   }
@@ -398,27 +432,34 @@ export class DocxReader {
       const mark = this.unrepresented.length;
       let next = this.readPage(sectPr) ?? {};
       const notes = this.unrepresented.splice(mark);
+      for (const note of notes) if (this.noted.get(noteKey(note)) === note) this.noted.delete(noteKey(note));
       const knownPaper = paperKnown(sectPr);
-      const change = pageChange(current, next, knownPaper);
+      if (!knownPaper) {
+        const { size: _unknown, ...rest } = next; // the paper before it
+        next = { ...rest, ...(current.size !== undefined ? { size: current.size } : {}) };
+      }
       const type = at(el(sectPr, "type"), "val");
-      let dropped = parseColumns(sectPr).dropped;
-      let into = change;
+      const change = this.pageChange(current, next);
+      let dropped = 0;
+      let into: Record<string, unknown>;
+      // Columns and a frame are held to the page the model has, which is not always the section's.
+      let fitted: ReturnType<typeof fitPage>;
       if (type === "continuous" && change.orientation === undefined && change.size === undefined) {
         // On the same page: the columns change, and nothing else can.
-        const { columns, ...rest } = change;
-        into = { start: "continuous", ...(columns !== undefined ? { columns } : {}) };
-        dropped += Object.keys(rest).length > 0 ? 1 : 0;
         const { columns: _before, ...page } = current;
-        current = next.columns !== undefined ? { ...page, columns: next.columns } : page;
+        fitted = fitPage(next.columns !== undefined ? { ...page, columns: next.columns } : page);
+        const { columns } = this.pageChange(current, fitted.page);
+        into = { start: "continuous", ...(columns !== undefined ? { columns } : {}) };
+        const { columns: _columns, ...rest } = change;
+        dropped += Object.keys(rest).length > 0 ? 1 : 0;
       } else {
         dropped += type === undefined || type === "nextPage" || type === "continuous" ? 0 : 1;
-        if (!knownPaper) {
-          next = { ...next };
-          delete next.size;
-          if (current.size !== undefined) next.size = current.size;
-        }
-        current = next;
+        fitted = fitPage(next);
+        into = this.pageChange(current, fitted.page);
+        this.placeBands(current, fitted.page, into, notes);
       }
+      current = fitted.page;
+      dropped += fitted.degraded || parseColumns(sectPr).degraded ? 1 : 0;
       dropped += restarts(sectPr, true) ? 1 : 0;
       dropped += knownPaper ? 0 : 1;
       this.sectionPlan.push({
@@ -432,6 +473,70 @@ export class DocxReader {
   }
 
   /**
+   * The bands a break changes, each its own copy. One past what the copies may add up to is
+   * left out of the break, and counted: the page keeps the one it had.
+   */
+  private placeBands(from: Record<string, unknown>, to: Record<string, unknown>, into: Record<string, unknown>, notes: UnrepresentedNote[]): void {
+    for (const key of Schema.PAGE_BANDS) {
+      if (into[key] === undefined) continue;
+      const band = this.repeats.take(into[key] as object, true);
+      if (band !== null) {
+        into[key] = band;
+        continue;
+      }
+      delete into[key];
+      if (from[key] === undefined) delete to[key];
+      else to[key] = from[key];
+      notes.push({ where: `/page/${key}`, kind: "layout-not-preserved", count: 1 });
+    }
+  }
+
+  /** What tells two header or footer models apart: one number per distinct content. */
+  private bandId(band: object): number {
+    let id = this.bandIds.get(band);
+    if (id === undefined) {
+      const json = JSON.stringify(band);
+      id = this.bandContents.get(json) ?? this.bandContents.size;
+      this.bandContents.set(json, id);
+      this.bandIds.set(band, id);
+    }
+    return id;
+  }
+
+  /**
+   * What a section changes from the page before it. PHP `pageChange()`: a side is compared
+   * with defaults filled in; a band a section no longer shows is `{"blocks": []}`; the
+   * first-page bands are never inherited, so never compared.
+   */
+  private pageChange(from: Record<string, unknown>, to: Record<string, unknown>): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    const orientation = (p: Record<string, unknown>): unknown => p.orientation ?? "portrait";
+    if (orientation(from) !== orientation(to)) out.orientation = orientation(to);
+    const size = (p: Record<string, unknown>): unknown => p.size ?? "letter";
+    if (size(from) !== size(to)) out.size = size(to);
+    const was = (from.margins ?? {}) as Record<string, number>;
+    const now = (to.margins ?? {}) as Record<string, number>;
+    const margins: Record<string, number> = {};
+    // In PHP's order, which the writer reads back the same: top, left, bottom, right.
+    for (const side of ["top", "left", "bottom", "right", "header", "footer"]) {
+      const fallback = side === "header" || side === "footer" ? 36 : 72;
+      const value = now[side] ?? fallback;
+      if ((was[side] ?? fallback) !== value) margins[side] = value;
+    }
+    if (Object.keys(margins).length > 0) out.margins = margins;
+    for (const key of Schema.PAGE_BANDS) {
+      const previous = key === "firstHeader" || key === "firstFooter" ? undefined : (from[key] as Any);
+      const band = to[key] as object | undefined;
+      if (band !== undefined && (previous === undefined || this.bandId(band) !== this.bandId(previous))) out[key] = band;
+      else if (band === undefined && previous !== undefined && !(Array.isArray(previous.blocks) && previous.blocks.length === 0)) out[key] = { blocks: [] };
+    }
+    if (JSON.stringify(to.border) !== JSON.stringify(from.border)) out.border = to.border ?? { style: "none" };
+    const columns = to.columns ?? { count: 1 };
+    if (JSON.stringify(columns) !== JSON.stringify(from.columns ?? { count: 1 })) out.columns = columns;
+    return out;
+  }
+
+  /**
    * The section the top-level walk has just passed the end of: the width the next blocks
    * measure against, what was dropped, and the break, if it is one.
    */
@@ -441,8 +546,8 @@ export class DocxReader {
     this.contentWidth = plan.width;
     this.sectionColumns = plan.columns;
     const where = `/blocks/${blocks.length}`;
-    for (const note of plan.notes) this.unrepresented.push({ ...note, where: where + note.where });
-    if (plan.dropped > 0) this.unrepresented.push({ where, kind: "layout-not-preserved", count: plan.dropped });
+    for (const note of plan.notes) this.report({ ...note, where: where + note.where });
+    if (plan.dropped > 0) this.report({ where, kind: "layout-not-preserved", count: plan.dropped });
     blocks.push({ type: "pageBreak", page: plan.break } as Block);
   }
 
@@ -491,7 +596,9 @@ export class DocxReader {
     for (const side of [...BOX_EDGES, "header", "footer"] as const) {
       const value = numAttr(pgMar, side);
       const fallback = side === "header" || side === "footer" ? 720 : 1440;
-      if (value !== null && value !== fallback) margins[side] = points(value);
+      if (value === null || value === fallback) continue;
+      if (value < 0 && fallback === 720) this.note("/page", "layout-not-preserved"); // a distance from the paper's edge
+      else margins[side] = points(value);
     }
     if (Object.keys(margins).length > 0) out.margins = margins;
 
@@ -562,7 +669,7 @@ export class DocxReader {
     let partName: string | null = null;
     for (const node of sectPr.children) {
       if (node.name === `${kind}Reference` && (at(node, "type") ?? "default") === type) {
-        const target = this.rels[at(node, "id") ?? ""]?.target;
+        const target = this.rels.get(at(node, "id") ?? "")?.target;
         partName = typeof target === "string" ? "word/" + target.replace(/\\/g, "/").replace(/^\/+/, "") : null;
       }
     }
@@ -681,7 +788,7 @@ export class DocxReader {
 
     const rPr = el(firstRun ?? undefined, "rPr");
     const sz = Number(at(el(rPr, "sz"), "val"));
-    if (Number.isInteger(sz) && at(el(rPr, "sz"), "val") !== undefined && sz !== 18) band.size = sz / 2;
+    if (Number.isInteger(sz) && at(el(rPr, "sz"), "val") !== undefined && sz !== 18 && sz > 0) band.size = sz / 2;
     const color = (at(el(rPr, "color"), "val") ?? "").toUpperCase();
     if (/^[0-9A-F]{6}$/.test(color) && color !== "6B7280") band.color = "#" + color;
 
@@ -716,7 +823,7 @@ export class DocxReader {
   /** What a header or footer held that the model could not (last-word#5). */
   private noteBand(key: string, images: number, blocks: number, charts: number): void {
     for (const [kind, count] of [["image", images], ["nested-block", blocks], ["chart", charts]] as const) {
-      if (count > 0) this.unrepresented.push({ where: `/page/${key}`, kind, count });
+      if (count > 0) this.report({ where: `/page/${key}`, kind, count });
     }
   }
 
@@ -730,7 +837,7 @@ export class DocxReader {
 
     return {
       font: ascii !== undefined && ascii !== "" && ascii !== "Calibri" ? ascii : null,
-      size: sz !== null && sz !== 22 ? sz / 2 : null,
+      size: sz !== null && sz !== 22 && sz > 0 ? sz / 2 : null,
     };
   }
 
@@ -757,16 +864,16 @@ export class DocxReader {
     return node ? node.text : null;
   }
 
-  private loadRels(name: string): Record<string, RelInfo> {
+  private loadRels(name: string): Map<string, RelInfo> {
+    const out = new Map<string, RelInfo>();
     const xml = this.partText(name);
-    if (!xml) return {};
+    if (!xml) return out;
     const root = parseXml(xml);
-    const out: Record<string, RelInfo> = {};
     for (const rel of els(root, "Relationship")) {
       const id = at(rel, "Id");
       const target = at(rel, "Target");
       if (!id || !target) continue;
-      out[id] = { target, external: at(rel, "TargetMode") === "External" };
+      out.set(id, { target, external: at(rel, "TargetMode") === "External" });
     }
     return out;
   }
@@ -779,7 +886,7 @@ export class DocxReader {
    */
   private loadFootnotes(): void {
     this.footnoteNodes = new Map();
-    this.footnoteRels = {};
+    this.footnoteRels = new Map();
     this.footnotesRoot = null;
     const part = this.relatedPart("footnotes");
     if (part === null) return;
@@ -795,7 +902,7 @@ export class DocxReader {
 
     const relsName = `word/_rels/${name.split("/").pop()}.rels`;
     const partRels = this.partText(relsName);
-    this.footnoteRels = partRels !== null ? this.loadRels(relsName) : {};
+    this.footnoteRels = partRels !== null ? this.loadRels(relsName) : new Map();
   }
 
   /** The document's comments part and what extends it, or null without one. Read as the footnotes part is. */
@@ -852,27 +959,30 @@ export class DocxReader {
       }
     }
     const blocks = this.footnoteCache.get(id)!;
+    if (blocks.length === 0) return null;
     // A copy each time: a footnote referenced twice must not be one object
     // shared between two runs of the model.
-    return blocks.length === 0 ? null : { text: "", footnote: { blocks: JSON.parse(JSON.stringify(blocks)) as Block[] } };
+    const own = this.repeats.take(blocks, false);
+    if (own === null) this.note("/blocks", "layout-not-preserved"); // more copies than the model may hold: its mark goes
+    return own === null ? null : { text: "", footnote: { blocks: own } };
   }
 
-  private loadNumbering(): Record<string, boolean> {
+  private loadNumbering(): Map<string, boolean> {
+    const out = new Map<string, boolean>();
     const xml = this.partText("word/numbering.xml");
-    if (!xml) return {};
+    if (!xml) return out;
     const root = parseXml(xml);
-    const abstractOrdered: Record<string, boolean> = {};
+    const abstractOrdered = new Map<string, boolean>();
     for (const abs of els(root, "abstractNum")) {
       const id = at(abs, "abstractNumId") ?? "";
       const lvl0 = els(abs, "lvl").find((l) => at(l, "ilvl") === "0") ?? el(abs, "lvl");
       const fmt = at(el(lvl0, "numFmt"), "val") ?? "bullet";
-      abstractOrdered[id] = ORDERED_NUM_FMTS.includes(fmt);
+      abstractOrdered.set(id, ORDERED_NUM_FMTS.includes(fmt));
     }
-    const out: Record<string, boolean> = {};
     for (const num of els(root, "num")) {
       const numId = at(num, "numId") ?? "";
       const absId = at(el(num, "abstractNumId"), "val") ?? "";
-      out[numId] = abstractOrdered[absId] ?? false;
+      out.set(numId, abstractOrdered.get(absId) ?? false);
     }
     return out;
   }
@@ -893,7 +1003,7 @@ export class DocxReader {
 
     const flushList = (): void => {
       if (listBuf.length > 0) {
-        blocks.push(...this.buildLists(listBuf));
+        append(blocks, this.buildLists(listBuf));
         listBuf = [];
       }
     };
@@ -938,7 +1048,7 @@ export class DocxReader {
       sectionEnded = ctx.topLevel === true && node.name === "p" && el(el(node, "pPr"), "sectPr") !== undefined;
       if (tocUntil !== null) {
         if (index < tocUntil.index) continue;
-        blocks.push(...this.paragraphPart(node, tocUntil.end, false));
+        append(blocks, this.paragraphPart(node, tocUntil.end, false));
         tocUntil = null;
         continue;
       }
@@ -950,10 +1060,10 @@ export class DocxReader {
         if (close === null) this.note("/blocks", "structure-not-recovered");
         else {
           flushAll();
-          blocks.push(...this.paragraphPart(node, toc.begin, true));
+          append(blocks, this.paragraphPart(node, toc.begin, true));
           blocks.push({ type: "toc", ...(toc.levels !== Schema.TOC_LEVELS_DEFAULT ? { levels: toc.levels } : {}) });
           this.tocCount++;
-          if (close.index === index) blocks.push(...this.paragraphPart(node, close.end, false));
+          if (close.index === index) append(blocks, this.paragraphPart(node, close.end, false));
           else tocUntil = close;
           continue;
         }
@@ -975,13 +1085,13 @@ export class DocxReader {
       }
       if (node.name === "sdt") {
         flushAll();
-        blocks.push(...this.parseTaggedSdt(node));
+        append(blocks, this.parseTaggedSdt(node));
         continue;
       }
       if (node.name === "AlternateContent") {
         // A choice the reader does not understand, with no fallback: its text.
         flushAll();
-        blocks.push(...this.textOfMarkup(node));
+        append(blocks, this.textOfMarkup(node));
         continue;
       }
 
@@ -999,14 +1109,17 @@ export class DocxReader {
 
       if (p.leading.length > 0) {
         flushAll();
-        blocks.push(...p.leading);
+        append(blocks, p.leading);
       }
       if (p.numPr !== null) {
         flushCode();
         flushQuote();
         const { format, ...mark } = p.revision ?? {};
         if (format !== undefined) this.revisions.unkept++; // a list item has no paragraph formatting to change
-        listBuf.push({ ...p.numPr, runs: p.runs, revision: Object.keys(mark).length > 0 ? mark : null });
+        const marked = Object.keys(mark).length;
+        const kept = marked > 0 && (!this.preserving || Revisions.hasText(p)); // an empty item's mark is accepted
+        if (!kept) this.revisions.unkept += marked;
+        listBuf.push({ ...p.numPr, runs: p.runs, revision: kept ? mark : null });
         continue;
       }
       // Code: the SDT-less tolerance path — a bare style, or PHP last-word ≤0.1.x output,
@@ -1024,7 +1137,7 @@ export class DocxReader {
       if (isQuote) {
         flushList();
         flushCode();
-        (quoteBuf ??= []).push(...this.paragraphBlocks(p));
+        append((quoteBuf ??= []), this.paragraphBlocks(p));
         continue;
       }
       flushAll();
@@ -1035,14 +1148,14 @@ export class DocxReader {
         const last = p.segments!.length - 1;
         p.segments!.forEach((runs, k) => {
           if (k > 0) blocks.push({ type: "columnBreak" } as Block);
-          if (runs.length > 0) blocks.push(...this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false, revision: k === last ? p.revision : null }));
+          if (runs.length > 0) append(blocks, this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false, revision: k === last ? p.revision : null }));
           else if (k === last) this.revisions.unkept += revisionCount(p);
         });
-        blocks.push(...p.images);
+        append(blocks, p.images);
         if (p.pageBreak) blocks.push({ type: "pageBreak" });
         continue;
       }
-      blocks.push(...this.paragraphBlocks(p));
+      append(blocks, this.paragraphBlocks(p));
     }
     // The paragraph the writer closes an empty last section with is not the author's.
     flushAll();
@@ -1054,9 +1167,11 @@ export class DocxReader {
   /** What one paragraph that is not a list item or code becomes: itself, its pictures, its page break. */
   private paragraphBlocks(p: Paragraph): Block[] {
     const text = plainText(p.runs);
-    const bare = text === "" && p.images.length === 0;
+    const shown = hasContent(p.runs);
+    const bare = !shown && p.images.length === 0;
     // A paragraph with nothing to show carries no revision: its mark's insertion is accepted.
-    const kept = p.revision !== null && (text !== "" || (p.runs.length > 0 && p.images.length === 0));
+    // A read that accepts them all joins the paragraph by its mark, whatever its runs are.
+    const kept = p.revision !== null && (text !== "" || ((shown || p.images.length === 0) && (this.preserving ? Revisions.hasText(p) : p.runs.length > 0)));
     if (!kept) this.revisions.unkept += revisionCount(p);
     const revision = kept ? { revision: p.revision } : {};
     if (bare && p.pageBreak) return [{ type: "pageBreak" }];
@@ -1067,25 +1182,43 @@ export class DocxReader {
       return [{ type: "hr" }];
     } else if (bare && p.runs.length === 0 && p.revision?.delete !== undefined) {
       return []; // an empty paragraph whose mark is deleted is gone
-    } else if (text !== "" || (p.images.length === 0 && (p.runs.length > 0 || !(p.drawn || this.inBand)))) {
+    } else if (shown || (p.images.length === 0 && (p.runs.length > 0 || !(p.drawn || this.inBand)))) {
       // In a header or footer an empty paragraph is the container's own, as in PHP.
       blocks.push({ type: "paragraph", runs: p.runs, ...p.props, ...revision } as Block);
     }
-    blocks.push(...p.images);
+    append(blocks, p.images);
     if (p.pageBreak) blocks.push({ type: "pageBreak" });
     return blocks;
   }
 
   /**
    * What a paragraph holds before (or after) the element `end` -- the text around a TOC -- as
-   * the blocks it reads as: a paragraph when there is text, nothing otherwise. Read from a
-   * copy cut at the child that holds `end`. Mirrors PHP `paragraphPart()`.
+   * the blocks it reads as: a paragraph, its pictures and its page break, or nothing when
+   * there is none of them.
    */
   private paragraphPart(p: XmlNode, end: XmlNode, before: boolean): Block[] {
-    const cut = p.children.findIndex((child) => child === end || holds(child, end));
-    const kept = p.children.filter((child, i) => (before ? i < cut : i > cut || child.name === "pPr"));
-    const read = this.parseParagraph({ ...p, children: kept });
-    return plainText(read.runs) === "" ? [] : [{ type: "paragraph", runs: read.runs, ...read.props } as Block];
+    const read = this.parseParagraph(this.partAround(p, end, before));
+    if (read.segments !== null) this.note("/blocks", "layout-not-preserved", read.segments.length - 1);
+    if (!hasContent(read.runs) && read.images.length === 0 && !read.pageBreak) {
+      this.revisions.unkept += revisionCount(read);
+      return [];
+    }
+    return this.paragraphBlocks({ ...read, level: null });
+  }
+
+  /**
+   * An element's copy with what it holds before (or after) `end`, which is somewhere inside
+   * it: cut through every wrapper and run on the way, each keeping its properties. The
+   * paragraph's mark, and what was changed about it, goes with the part after.
+   */
+  private partAround(node: XmlNode, end: XmlNode, before: boolean): XmlNode {
+    const at = node.children.findIndex((child) => child === end || holds(child, end));
+    const kept = node.children.filter((child, i) => (before ? i < at : i > at || (i < at && PROPERTIES.includes(child.name))));
+    const cut = node.children[at]!;
+    if (cut !== end) kept.splice(before ? kept.length : kept.length - (node.children.length - 1 - at), 0, this.partAround(cut, end, before));
+    const part = { ...node, children: before && node.name === "p" ? kept.map(withoutMark) : kept };
+    if (node.name === "r") this.comments?.partOf(part, node);
+    return part;
   }
 
   /**
@@ -1105,12 +1238,12 @@ export class DocxReader {
         case "sdt": {
           const content = el(node, "sdtContent");
           if (lastWordTag(node) !== null) out.push(node);
-          else if (content) out.push(...this.blockChildren(content));
+          else if (content) append(out, this.blockChildren(content));
           break;
         }
         case "AlternateContent": {
           const taken = branch(node);
-          if (taken !== null) out.push(...this.blockChildren(taken));
+          if (taken !== null) append(out, this.blockChildren(taken));
           else out.push(node);
           break;
         }
@@ -1130,7 +1263,7 @@ export class DocxReader {
         case "moveFrom":
           break;
         default:
-          out.push(...this.blockChildren(node));
+          append(out, this.blockChildren(node));
       }
     }
     return out;
@@ -1165,9 +1298,33 @@ export class DocxReader {
 
   /** One more of a report kind at a place: counts only, never document text. */
   private note(where: string, kind: UnrepresentedKind, count = 1): void {
-    const known = this.unrepresented.find((n) => n.where === where && n.kind === kind);
+    const known = this.noted.get(noteKey({ where, kind }));
     if (known !== undefined) known.count += count;
-    else this.unrepresented.push({ where, kind, count });
+    else this.report({ where, kind, count });
+  }
+
+  /** A report of its own, whatever else was reported at its place. */
+  private report(note: UnrepresentedNote): void {
+    this.unrepresented.push(note);
+    if (!this.noted.has(noteKey(note))) this.noted.set(noteKey(note), note);
+  }
+
+  /** Formatting as the model holds it: a colour, a size or a border it does not take goes, and is counted. */
+  private sound<T extends Record<string, unknown>>(props: T): T {
+    let dropped = 0;
+    const out: Record<string, unknown> = { ...props };
+    for (const [key, value] of Object.entries(props)) {
+      if (key === "borders") {
+        const clean = cleanBorders(value as Record<string, unknown>);
+        out.borders = clean.borders;
+        dropped += clean.dropped;
+      } else if ((HEX_KEYS.includes(key) && !HEX.test(value as string)) || (POSITIVE_KEYS.includes(key) && !((value as number) > 0))) {
+        delete out[key];
+        dropped++;
+      }
+    }
+    if (dropped > 0) this.note(this.shapeWhere, "format-approximated", dropped);
+    return out as T;
   }
 
   /**
@@ -1214,7 +1371,7 @@ export class DocxReader {
     this.boxSpill = [];
     if (content === null) return [shape, ...spill];
     if (Shapes.isLine(shape)) {
-      delete shape.geometry; // a line holds no text: a box that does
+      asBox(shape);
       this.note(this.shapeWhere, "format-approximated");
     }
     const [kept, over] = Shapes.fit(blocks);
@@ -1269,10 +1426,10 @@ export class DocxReader {
     });
     return {
       style,
-      props: paragraphPropsFrom(pPr),
+      props: this.sound(paragraphPropsFrom(pPr)),
       level: raw === null ? null : Math.min(6, Math.max(1, raw)),
       numPr: numPr
-        ? { numId: at(el(numPr, "numId"), "val") ?? "", ilvl: parseInt(at(el(numPr, "ilvl"), "val") ?? "0", 10) || 0 }
+        ? { numId: at(el(numPr, "numId"), "val") ?? "", ilvl: Math.max(0, Math.min(MAX_LIST_LEVEL, parseInt(at(el(numPr, "ilvl"), "val") ?? "0", 10) || 0)) }
         : null,
       bottomBorder: el(el(pPr, "pBdr"), "bottom") !== undefined,
       codeLanguage: legacyBookmarkLanguage(p),
@@ -1300,27 +1457,31 @@ export class DocxReader {
         case "r":
           // A list: one w:r holding text AND a footnote reference (another
           // producer's spelling) is two runs in the model.
-          runs.push(...this.parseRun(child, link, state));
+          append(runs, this.parseRun(child, link, state));
           break;
         case "hyperlink": {
-          const rel = this.rels[at(child, "id") ?? ""];
+          const rel = this.rels.get(at(child, "id") ?? "");
           const anchor = at(child, "anchor");
           const url = rel?.external ? rel.target : anchor ? `#${anchor}` : undefined;
-          runs.push(...this.parseInline(child, url ?? link, state));
+          append(runs, this.parseInline(child, url ?? link, state));
           break;
         }
         case "fldSimple": {
           const token = fieldToken(at(child, "instr") ?? "");
           const inner = this.parseInline(child, link, state);
           if (token === "") {
-            runs.push(...inner);
+            append(runs, inner);
             break;
           }
           if (!this.inBand) {
             // In body text an allow-listed field is a field run, its cached result the text.
-            const shown = inner.filter((piece) => piece[BOOKMARK] === undefined);
-            const { [COLUMN_BREAK]: _column, ...own } = shown[0] ?? { text: "" };
-            runs.push({ ...own, text: plainText(shown), field: own.field ?? token });
+            const notes = inner.filter(isNoteRun); // a field shows text: a footnote mark in it goes after it
+            const shown = inner.filter((piece) => piece[BOOKMARK] === undefined && !isNoteRun(piece));
+            const { [COLUMN_BREAK]: _column, comments: _comments, ...own } = shown[0] ?? { text: "", ...(this.preserving ? this.revisions.current(false) : {}) };
+            // One run for all of them, so it is in every range any of them is in.
+            const ids = [...new Set(shown.flatMap((piece) => piece.comments ?? []))];
+            runs.push(this.fieldRun({ ...own, text: plainText(shown), ...(ids.length > 0 ? { comments: ids } : {}), field: own.field ?? token }));
+            append(runs, notes);
             state.seenText = true;
             break;
           }
@@ -1333,12 +1494,12 @@ export class DocxReader {
         case "AlternateContent": {
           const taken = this.mcDepth < MAX_MC_DEPTH ? branch(child) : null;
           if (taken === null) {
-            state.images.push(...this.textOfMarkup(child));
+            append(state.images, this.textOfMarkup(child));
             break;
           }
           this.mcDepth++;
           try {
-            runs.push(...this.parseInline(taken, link, state));
+            append(runs, this.parseInline(taken, link, state));
           } finally {
             this.mcDepth--;
           }
@@ -1348,9 +1509,9 @@ export class DocxReader {
         case "moveTo":
         case "del":
         case "moveFrom":
-          if (this.preserving) runs.push(...this.revisions.within(child, () => this.parseInline(child, link, state)));
+          if (this.preserving) append(runs, this.revisions.within(child, () => this.parseInline(child, link, state)));
           // Accepted: a deletion's text is dropped, a move's source too (its text is at its destination).
-          else if (child.name === "ins" || child.name === "moveTo") runs.push(...this.parseInline(child, link, state));
+          else if (child.name === "ins" || child.name === "moveTo") append(runs, this.parseInline(child, link, state));
           break;
         case "moveFromRangeStart":
         case "moveFromRangeEnd":
@@ -1366,10 +1527,10 @@ export class DocxReader {
           break;
         case "bookmarkStart":
         case "bookmarkEnd":
-          runs.push(...this.bookmarkMark(child));
+          append(runs, this.bookmarkMark(child));
           break;
         default:
-          runs.push(...this.parseInline(child, link, state));
+          append(runs, this.parseInline(child, link, state));
       }
     }
     return runs;
@@ -1403,8 +1564,8 @@ export class DocxReader {
         continue;
       }
       const taken = this.mcDepth + depth < MAX_MC_DEPTH ? branch(node) : null;
-      if (taken !== null) out.push(...this.runChildren(taken, state, depth + 1));
-      else state.images.push(...this.textOfMarkup(node)); // too deep, or no branch it can read
+      if (taken !== null) append(out, this.runChildren(taken, state, depth + 1));
+      else append(state.images, this.textOfMarkup(node)); // too deep, or no branch it can read
     }
     return out;
   }
@@ -1438,7 +1599,7 @@ export class DocxReader {
         const done = state.fieldsOff ? null : bodyField(child, state);
         if (done === null) continue;
         flush();
-        if (done.token !== null) out.push({ ...this.runWith(done.text, done.from ?? r, link), ...carried(), field: done.token });
+        if (done.token !== null) out.push(this.fieldRun({ ...this.runWith(done.text, done.from ?? r, link), ...carried(), field: done.token }));
         continue;
       }
       switch (child.name) {
@@ -1471,7 +1632,7 @@ export class DocxReader {
           const note = this.footnoteRun(at(child, "id") ?? "");
           if (note !== null && this.inTextBox) {
             // A text box holds no footnote: its text goes after the box.
-            this.boxSpill.push(...note.footnote!.blocks);
+            append(this.boxSpill, note.footnote!.blocks);
             this.note(this.shapeWhere, "nested-block");
           } else if (note !== null) {
             flush();
@@ -1489,7 +1650,7 @@ export class DocxReader {
         }
         case "br":
           if (deleted && ["page", "column"].includes(at(child, "type") ?? "")) this.revisions.unkept++; // a deleted break: not made live
-          else if (at(child, "type") === "page" && this.inTextBox) this.note(this.shapeWhere, "layout-not-preserved"); // no pages in it to break
+          else if (at(child, "type") === "page" && (this.inTextBox || this.inFootnote)) this.note(this.shapeWhere, "layout-not-preserved"); // no pages in it to break
           else if (at(child, "type") === "page") state.pageBreak = true;
           else if (at(child, "type") === "column") {
             // A run of its own, so the words either side never fuse.
@@ -1507,7 +1668,7 @@ export class DocxReader {
         case "pict": {
           const vml = this.inBand ? null : readVml(child);
           if (vml !== null && deleted) this.revisions.unkept++;
-          else if (vml !== null) state.images.push(...this.readShape(vml));
+          else if (vml !== null) append(state.images, this.readShape(vml));
           break;
         }
         case "drawing": {
@@ -1518,14 +1679,14 @@ export class DocxReader {
           }
           const wsp = this.inBand ? null : readWsp(child);
           if (wsp !== null) {
-            state.images.push(...this.readShape(wsp));
+            append(state.images, this.readShape(wsp));
             break;
           }
           // A picture before a header's text -- a logo beside an address -- goes first.
           const first = this.inBand && !state.seenText && text === "";
           const read = this.parseDrawing(child);
           if (this.inTextBox && read[0]?.type === "chart") this.note(this.shapeWhere, "chart"); // a text box holds no chart
-          else (first ? state.leading : state.images).push(...read);
+          else append(first ? state.leading : state.images, read);
           break;
         }
         default:
@@ -1536,9 +1697,17 @@ export class DocxReader {
     return out;
   }
 
+  /** A field's run. With no text there is nothing for a revision to be about: it is accepted, and counted. */
+  private fieldRun(run: Run): Run {
+    if (run.text !== "" || run.revision === undefined) return run;
+    const { revision, ...rest } = run;
+    this.revisions.unkept += Object.keys(revision).length;
+    return rest;
+  }
+
   /** A model run from text and its w:r's run properties. */
   private runWith(text: string, r: XmlNode, link: string | undefined): Run {
-    return { text, ...runPropsFrom(el(r, "rPr")), ...(link ? { link } : {}) };
+    return { text, ...this.sound(runPropsFrom(el(r, "rPr"))), ...(link ? { link } : {}) };
   }
 
   // ── Lists ────────────────────────────────────────────────────────────────
@@ -1553,7 +1722,7 @@ export class DocxReader {
         group.push(flat[i]!);
         i++;
       }
-      const ordered = this.numOrdered[numId] ?? false;
+      const ordered = this.numOrdered.get(numId) ?? false;
       const items = buildTree(group);
       const block: Block = ordered
         ? ({ type: "list", ordered: true, items } as Block)
@@ -1584,13 +1753,16 @@ export class DocxReader {
     const tblW = el(tblPr, "tblW");
     if (at(tblW, "type") === "pct") {
       const w = numAttr(tblW, "w");
-      if (w !== null) table.width = Math.round((w / 50) * 100) / 100;
+      const width = w === null ? null : Math.round((w / 50) * 100) / 100;
+      if (width !== null && width > 0 && width <= 100) table.width = width;
+      else if (width !== null) this.note(this.shapeWhere, "format-approximated"); // wider than the text, or nothing
     }
 
     const jc = at(el(tblPr, "jc"), "val");
     if (jc === "center" || jc === "right") table.align = jc;
 
-    const borders = bordersFrom(el(tblPr, "tblBorders"), TABLE_EDGES);
+    const found = bordersFrom(el(tblPr, "tblBorders"), TABLE_EDGES);
+    const borders = found && this.sound({ borders: found }).borders;
     if (borders && !isDefaultTableBorders(borders)) table.borders = borders;
 
     const padding = sidesFrom(el(tblPr, "tblCellMar"));
@@ -1601,7 +1773,9 @@ export class DocxReader {
     // not tested for exact equality, so a three-column table whose width does
     // not divide by three is still recognised as equal.
     const total = grid.reduce((a, b) => a + b, 0);
-    if (grid.length > 0 && total > 0 && !sameGrid(grid, splitColumns(total, grid.length))) {
+    if (grid.some((w) => w < 0)) {
+      this.note(this.shapeWhere, "format-approximated");
+    } else if (grid.length > 0 && total > 0 && !sameGrid(grid, splitColumns(total, grid.length))) {
       table.widths = grid.map((w) => Math.round((w / total) * 10000) / 100);
     }
 
@@ -1612,8 +1786,10 @@ export class DocxReader {
       vMerge: string | null;
       cell: Record<string, unknown> | null;
     }
+    const headers: boolean[] = [];
     const laid: Slot[][] = els(tbl, "tr").map((tr) => {
       const header = el(el(tr, "trPr"), "tblHeader") !== undefined;
+      headers.push(header);
       const slots: Slot[] = [];
       let col = 0;
       for (const tc of els(tr, "tc")) {
@@ -1625,15 +1801,17 @@ export class DocxReader {
         let cell: Record<string, unknown> | null = null;
         if (vMerge !== "continue") {
           cell = { blocks: this.parseBlocks(tc, ctx) };
+          const format: Record<string, unknown> = {};
 
           const fill = at(el(tcPr, "shd"), "fill");
           // A header row's grey came FROM `header`, so it is attributable and
           // not surfaced. Any other fill is the author's.
           if (fill !== undefined && fill !== "auto" && !(header && fill.toUpperCase() === HEADER_FILL)) {
-            cell.shading = `#${fill.toUpperCase()}`;
+            format.shading = `#${fill.toUpperCase()}`;
           }
           const cellBorders = bordersFrom(el(tcPr, "tcBorders"), BOX_EDGES);
-          if (cellBorders) cell.borders = cellBorders;
+          if (cellBorders) format.borders = cellBorders;
+          Object.assign(cell, this.sound(format));
           const cellPadding = sidesFrom(el(tcPr, "tcMar"));
           if (cellPadding) cell.padding = cellPadding;
           const valign = at(el(tcPr, "vAlign"), "val");
@@ -1648,21 +1826,20 @@ export class DocxReader {
     });
 
     // Pass 2: fold each run of continuations back into the cell that started it.
-    laid.forEach((line, r) => {
+    // Bottom up, a grid column at a time: how many continuations a cell has under it.
+    let below = new Map<number, number>();
+    for (const line of [...laid].reverse()) {
+      const here = new Map<number, number>();
       for (const slot of line) {
-        if (slot.vMerge !== "restart" || !slot.cell) continue;
-        let covered = 1;
-        for (let below = r + 1; below < laid.length; below++) {
-          const match = laid[below]!.find((s) => s.col === slot.col && s.vMerge === "continue");
-          if (!match) break;
-          covered++;
-        }
-        if (covered > 1) slot.cell.rowSpan = covered;
+        const covered = below.get(slot.col) ?? 0;
+        if (slot.vMerge === "continue") here.set(slot.col, covered + 1);
+        else if (slot.vMerge === "restart" && slot.cell && covered > 0) slot.cell.rowSpan = covered + 1;
       }
-    });
+      below = here;
+    }
 
     table.rows = laid.map((line, r) => {
-      const header = el(el(els(tbl, "tr")[r]!, "trPr"), "tblHeader") !== undefined;
+      const header = headers[r]!;
       const cells = line.filter((s) => s.cell !== null).map((s) => s.cell!);
       return header ? { header: true, cells } : { cells };
     });
@@ -1681,7 +1858,7 @@ export class DocxReader {
     // In a header or footer only an EMBEDDED picture is read: a linked one is a URL,
     // and nothing here ever fetches.
     const rid = this.inBand ? at(blip, "embed") : (at(blip, "embed") ?? at(blip, "link"));
-    const rel = rid ? this.rels[rid] : undefined;
+    const rel = rid ? this.rels.get(rid) : undefined;
     if (!rel || (this.inBand && rel.external)) return [];
 
     const target = rel.target.replace(/^\.\//, "");
@@ -1702,8 +1879,7 @@ export class DocxReader {
     const block: Any = { type: "image", src: `data:${mime};base64,${base64Encode(media)}` };
 
     const extent = el(frame, "extent");
-    const cx = parseInt(at(extent, "cx") ?? "0", 10);
-    const cy = parseInt(at(extent, "cy") ?? "0", 10);
+    const [cx, cy] = [this.extentOf(extent, "cx"), this.extentOf(extent, "cy")];
     if (cx > 0) block.widthPx = Math.max(1, Math.round(cx / EMU_PER_PX));
     if (cy > 0) block.heightPx = Math.max(1, Math.round(cy / EMU_PER_PX));
 
@@ -1711,6 +1887,14 @@ export class DocxReader {
     if (descr) block.alt = descr;
 
     return [block as Block];
+  }
+
+  /** One side of a drawing's size in EMU, 0 for none. One no drawing has is none, and counted. */
+  private extentOf(extent: XmlNode | undefined, side: "cx" | "cy"): number {
+    const emu = parseInt(at(extent, side) ?? "0", 10) || 0;
+    if (emu <= MAX_NUMBER) return emu;
+    this.note(this.inBand ? this.shapeWhere : "/blocks", "layout-not-preserved");
+    return 0;
   }
 
   /**
@@ -1721,7 +1905,7 @@ export class DocxReader {
     const graphicData = findFirst(frame, "graphicData");
     if (!graphicData || at(graphicData, "uri") !== NS_C) return [];
     const rid = at(el(graphicData, "chart"), "id");
-    const rel = rid ? this.rels[rid] : undefined;
+    const rel = rid ? this.rels.get(rid) : undefined;
     if (!rel) return [];
     const target = rel.target.replace(/^\.\//, "");
     const partName = target.startsWith("/") ? target.slice(1) : `word/${target}`;
@@ -1734,12 +1918,11 @@ export class DocxReader {
     // The size, unless it is exactly what the writer gives a chart that names
     // none: the text column, DEFAULT_ASPECT as tall.
     const extent = el(frame, "extent");
-    const cx = parseInt(at(extent, "cx") ?? "0", 10) || 0;
-    const cy = parseInt(at(extent, "cy") ?? "0", 10) || 0;
+    const [cx, cy] = [this.extentOf(extent, "cx"), this.extentOf(extent, "cy")];
     const column = this.contentWidth * 635;
     if (cx > 0 && cy > 0 && !(cx === column && cy === Math.round(column * DEFAULT_ASPECT))) {
-      block.widthPx = Math.round(cx / EMU_PER_PX);
-      block.heightPx = Math.round(cy / EMU_PER_PX);
+      block.widthPx = Math.max(1, Math.round(cx / EMU_PER_PX));
+      block.heightPx = Math.max(1, Math.round(cy / EMU_PER_PX));
     }
     if (read.numberFormat !== null) block.numberFormat = read.numberFormat;
     const descr = at(el(frame, "docPr"), "descr");
@@ -1875,6 +2058,31 @@ function holds(node: XmlNode, wanted: XmlNode): boolean {
   return false;
 }
 
+/** The properties a wrapper, a paragraph or a run holds beside its content. */
+const PROPERTIES = ["pPr", "rPr", "sdtPr"];
+
+/** A `w:pPr` without its paragraph mark or a change to it; anything else as it is. */
+function withoutMark(node: XmlNode): XmlNode {
+  return node.name === "pPr" ? { ...node, children: node.children.filter((child) => child.name !== "rPr" && child.name !== "pPrChange") } : node;
+}
+
+/** Whether runs show something: text, or a footnote's mark. */
+function hasContent(runs: Run[]): boolean {
+  return runs.some((run) => run.text !== "" || isNoteRun(run));
+}
+
+/** Every element of a paragraph's own, in document order: none of a text box in it, nor of an `mc:AlternateContent` branch that is not read. */
+function* ownElements(node: XmlNode): Generator<XmlNode> {
+  const stack = [node];
+  while (stack.length > 0) {
+    const next = stack.pop()!;
+    if (next !== node) yield next;
+    if (next.name === "txbxContent") continue;
+    const taken = next.name === "AlternateContent" ? branch(next) : next;
+    for (let i = (taken?.children.length ?? 0) - 1; i >= 0; i--) stack.push(taken!.children[i]!);
+  }
+}
+
 const isTocInstruction = (instr: string): boolean => /^\s*TOC(?:\s|$)/i.test(instr);
 
 /** A TOC instruction's levels: `\o "1-n"`, clamped to 1-6, else the default. No other switch is read. */
@@ -1887,7 +2095,7 @@ function tocLevels(instr: string): number {
 function tocStart(p: XmlNode): { levels: number; begin: XmlNode } | null {
   let open: XmlNode | null = null;
   let instr = "";
-  for (const node of descendants(p)) {
+  for (const node of ownElements(p)) {
     if (node.name === "fldSimple") {
       const own = at(node, "instr") ?? "";
       if (isTocInstruction(own)) return { levels: tocLevels(own), begin: node };
@@ -1912,7 +2120,7 @@ function tocClose(children: XmlNode[], from: number, begin: XmlNode): { index: n
   if (begin.name === "fldSimple") return { index: from, end: begin };
   let depth = 0;
   for (let index = from; index < children.length; index++) {
-    for (const node of descendants(children[index]!)) {
+    for (const node of ownElements(children[index]!)) {
       if (node.name !== "fldChar" || (depth === 0 && node !== begin)) continue;
       const type = at(node, "fldCharType");
       if (type === "begin") depth++;
@@ -1992,55 +2200,23 @@ function sectionsIn(root: XmlNode): number {
   return count;
 }
 
-/**
- * What a section changes from the page before it. PHP `pageChange()`: a side is compared
- * with defaults filled in; a band a section no longer shows is `{"blocks": []}`; the
- * first-page bands are never inherited, so never compared.
- */
-function pageChange(from: Record<string, unknown>, to: Record<string, unknown>, knownPaper: boolean): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  const orientation = (p: Record<string, unknown>): unknown => p.orientation ?? "portrait";
-  if (orientation(from) !== orientation(to)) out.orientation = orientation(to);
-  const size = (p: Record<string, unknown>): unknown => p.size ?? "letter";
-  if (knownPaper && size(from) !== size(to)) out.size = size(to);
-  const was = (from.margins ?? {}) as Record<string, number>;
-  const now = (to.margins ?? {}) as Record<string, number>;
-  const margins: Record<string, number> = {};
-  // In PHP's order, which the writer reads back the same: top, left, bottom, right.
-  for (const side of ["top", "left", "bottom", "right", "header", "footer"]) {
-    const fallback = side === "header" || side === "footer" ? 36 : 72;
-    const value = now[side] ?? fallback;
-    if ((was[side] ?? fallback) !== value) margins[side] = value;
-  }
-  if (Object.keys(margins).length > 0) out.margins = margins;
-  for (const key of Schema.PAGE_BANDS) {
-    const previous = key === "firstHeader" || key === "firstFooter" ? undefined : (from[key] as Any);
-    const band = to[key];
-    if (band !== undefined && JSON.stringify(band) !== JSON.stringify(previous)) out[key] = band;
-    else if (band === undefined && previous !== undefined && !(Array.isArray(previous.blocks) && previous.blocks.length === 0)) out[key] = { blocks: [] };
-  }
-  if (JSON.stringify(to.border) !== JSON.stringify(from.border)) out.border = to.border ?? { style: "none" };
-  const columns = to.columns ?? { count: 1 };
-  if (JSON.stringify(columns) !== JSON.stringify(from.columns ?? { count: 1 })) out.columns = columns;
-  return out;
-}
-
 /** What the first section asks for that the model cannot hold. */
-function droppedByFirstSection(sectPr: XmlNode | undefined): number {
-  return parseColumns(sectPr).dropped + (restarts(sectPr, false) ? 1 : 0) + (paperKnown(sectPr) ? 0 : 1);
+function droppedByFirstSection(sectPr: XmlNode | undefined, degraded: boolean): number {
+  return (degraded || parseColumns(sectPr).degraded ? 1 : 0) + (restarts(sectPr, false) ? 1 : 0) + (paperKnown(sectPr) ? 0 : 1);
 }
 
 /**
  * A section's `w:cols` (ISO/IEC 29500-1 17.6.4) as the model's `columns`, or null for one
- * column, and how many settings had to change to get there (0 or 1). Unequal columns are the
+ * column, and whether a setting had to change to get there. Whether they fit is the page's
+ * question: see `fitPage()`. Unequal columns are the
  * `w:col` children unless `w:equalWidth` is on; Word writes them with no `w:num`. What the
  * model cannot hold degrades to the nearest it can, as the repairer makes it, and never by
  * dropping text. At most `MAX_COLUMNS` + 1 `w:col` are looked at: the children are
  * attacker-supplied. Mirrors PHP `parseColumns()`.
  */
-function parseColumns(sectPr: XmlNode | undefined): { columns: Record<string, unknown> | null; dropped: number } {
+function parseColumns(sectPr: XmlNode | undefined): { columns: Record<string, unknown> | null; degraded: boolean } {
   const cols = el(sectPr, "cols");
-  if (cols === undefined) return { columns: null, dropped: 0 };
+  if (cols === undefined) return { columns: null, degraded: false };
   const twips = (v: string | undefined): number | null => (v !== undefined && /^\s*-?\d{1,9}\s*$/.test(v) ? Number(v) : null);
   let degraded = false;
 
@@ -2076,7 +2252,7 @@ function parseColumns(sectPr: XmlNode | undefined): { columns: Record<string, un
     count = Schema.MAX_COLUMNS;
   }
 
-  let columns: Record<string, unknown> = { count };
+  const columns: Record<string, unknown> = { count };
   if (!equal && children.length !== count) {
     degraded = true; // fewer w:col than w:num: equal columns at w:num
     equal = true;
@@ -2106,13 +2282,29 @@ function parseColumns(sectPr: XmlNode | undefined): { columns: Record<string, un
   if (count > 1) {
     const sep = at(cols, "sep");
     if (sep !== undefined && toggleOn(sep)) columns.separator = true;
-    const fitted = fitColumns(columns, contentWidthOf(sectPr));
-    if (fitted !== columns) {
-      degraded = true;
-      columns = fitted;
-    }
   }
-  return { columns: columnCount(columns) > 1 ? columns : null, dropped: degraded ? 1 : 0 };
+  return { columns: count > 1 ? columns : null, degraded };
+}
+
+/**
+ * A page of the model with columns that fit it, as the repairer fits them, and no frame that
+ * leaves no room inside it; and whether either had to change.
+ */
+function fitPage(given: Record<string, unknown>): { page: Record<string, unknown>; degraded: boolean } {
+  const page = { ...given };
+  let degraded = false;
+  if (page.columns !== undefined) {
+    const fitted = fitColumns(page.columns as Record<string, unknown>, textTwips({ page }));
+    degraded = fitted !== page.columns;
+    if (columnCount(fitted) > 1) page.columns = fitted;
+    else delete page.columns;
+  }
+  const frame = Schema.pageFrame({ page });
+  if (frame !== null && 2 * (frame.inset + frame.width) >= Math.min(...Schema.pageSize({ page }))) {
+    delete page.border;
+    degraded = true;
+  }
+  return { page, degraded };
 }
 
 /** `w:pgNumType w:start`: a first section starting at 1 changes nothing; any later start is a restart. */
@@ -2171,11 +2363,12 @@ function pageDecoration(sectPr: XmlNode, document: XmlNode | null): Record<strin
 /** Twips between the margins: page width less left and right. Mirrors PHP `contentWidthOf()`. */
 function contentWidthOf(sectPr: XmlNode | undefined): number {
   if (!sectPr) return 9360;
-  const num = (v: string | undefined, d: number): number => (v !== undefined && /^-?\d+(\.\d+)?$/.test(v.trim()) ? Math.trunc(Number(v)) : d);
-  const w = num(at(el(sectPr, "pgSz"), "w"), 12240);
+  // Read as `readPage()` reads them, so columns are fitted to the page the model gets.
+  const num = (node: XmlNode | undefined, name: string, d: number): number => Math.trunc(numAttr(node, name) ?? d);
+  const w = num(el(sectPr, "pgSz"), "w", 12240);
   const pgMar = el(sectPr, "pgMar");
-  const left = num(at(pgMar, "left"), 1440);
-  const right = num(at(pgMar, "right"), 1440);
+  const left = num(pgMar, "left", 1440);
+  const right = num(pgMar, "right", 1440);
   return Math.max(1, w - left - right);
 }
 
@@ -2218,7 +2411,8 @@ function runPropsFrom(rPr: XmlNode | undefined): Record<string, unknown> {
     run.highlight = `#${shdFill.toUpperCase()}`;
   } else {
     const named = at(el(rPr, "highlight"), "val");
-    if (named && named !== "none" && HIGHLIGHT_NAMES[named]) run.highlight = HIGHLIGHT_NAMES[named];
+    const known = named === undefined ? undefined : HIGHLIGHT_NAMES.get(named);
+    if (known !== undefined) run.highlight = known;
   }
 
   return run;
@@ -2274,7 +2468,9 @@ function isEmptyParagraph(block: Block | undefined): boolean {
   );
 }
 
-/** A numeric attribute, or null when absent or unparseable. */
+/** The largest number read from an attribute, and what a larger one is read as: past it no measure means anything, and arithmetic on it can overflow. */
+const MAX_NUMBER = 1e15;
+
 /**
  * A field instruction as a band token (`Schema.fieldTokenOf()`): PAGE {page},
  * NUMPAGES {pages}, SECTIONPAGES {sectionpages}, `DATE \@ "d MMMM yyyy"`
@@ -2289,11 +2485,12 @@ function toggleOn(val: string | undefined): boolean {
   return val === undefined || !["0", "false", "none", "off"].includes(val.toLowerCase());
 }
 
+/** A numeric attribute, held to `MAX_NUMBER`, or null when absent or unparseable. */
 function numAttr(node: XmlNode | undefined, name: string): number | null {
   const raw = at(node, name);
   if (raw === undefined) return null;
   const n = Number(raw);
-  return Number.isFinite(n) ? n : null;
+  return Number.isFinite(n) ? Math.max(-MAX_NUMBER, Math.min(MAX_NUMBER, n)) : null;
 }
 
 /** Twips → points, kept exact for the halves the writer can emit. */

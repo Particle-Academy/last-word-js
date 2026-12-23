@@ -26,6 +26,11 @@
  */
 export const MAX_DEPTH = 257;
 
+/** Whether XML 1.0 can hold a character at all. */
+export function isXmlChar(code: number): boolean {
+  return code === 0x9 || code === 0xa || code === 0xd || (code >= 0x20 && code <= 0xd7ff) || (code >= 0xe000 && code <= 0xfffd) || (code >= 0x10000 && code <= 0x10ffff);
+}
+
 /**
  * The `name="value"` pairs of a start tag from `at`, values as written, in one pass:
  * a long run of anything that is not an attribute costs its length and no more.
@@ -120,6 +125,17 @@ function decodeOrNull(bytes: Uint8Array): string | null {
 /** A part's text, or "" when this port cannot decode it, which parses as nothing. */
 export function decodePart(bytes: Uint8Array): string {
   return decodeOrNull(bytes) ?? "";
+}
+
+/** A part's text, or null when its bytes are not valid in the encoding it says it is in. */
+export function decodeExactly(bytes: Uint8Array): string | null {
+  const encoding = partEncoding(bytes);
+  if (encoding === null) return null;
+  try {
+    return new TextDecoder(encoding, { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a part is refused, as opposed to merely malformed or fine. */

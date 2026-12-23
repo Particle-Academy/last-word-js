@@ -75,6 +75,33 @@ export function markDeleted(pPr: XmlNode | undefined): boolean {
 
 type Kind = "insert" | "delete" | "moveFrom" | "moveTo";
 type Entry = RevisionEntry & { name?: string };
+
+/** The move ranges open in one direction, by id. Every call is constant time, taken over a file's worth of them. */
+class OpenRanges {
+  private byId = new Map<string, { name: string; open: boolean }>();
+  private stack: { name: string; open: boolean }[] = [];
+
+  /** Opens a range; one already open under the same id ends, so a reused id is the innermost. */
+  start(id: string, name: string): void {
+    this.end(id);
+    const range = { name, open: true };
+    this.byId.set(id, range);
+    this.stack.push(range);
+  }
+
+  end(id: string): void {
+    const range = this.byId.get(id);
+    if (range !== undefined) range.open = false;
+    this.byId.delete(id);
+  }
+
+  /** The name of the range opened last that is still open. */
+  innermost(): string | undefined {
+    while (this.stack.length > 0 && !this.stack[this.stack.length - 1]!.open) this.stack.pop();
+    return this.stack[this.stack.length - 1]?.name;
+  }
+}
+
 type PropsOf = (node: XmlNode | undefined) => Record<string, unknown>;
 
 /**
@@ -88,7 +115,7 @@ export class RevisionState {
   private arrival: [Kind, Entry] | null = null;
   private departure: [Kind, Entry] | null = null;
   private format: Revision["format"] | null = null;
-  private openMoves = { from: new Map<string, string>(), to: new Map<string, string>() };
+  private openMoves = { from: new OpenRanges(), to: new OpenRanges() };
 
   /** Inside a deletion or a moved-away passage. */
   get deleted(): boolean {
@@ -110,7 +137,8 @@ export class RevisionState {
     const entry: Entry = this.entry(node);
     const open = kind === "moveFrom" ? this.openMoves.from : kind === "moveTo" ? this.openMoves.to : null;
     // The innermost open range names the move; with none open it stands alone.
-    if (open !== null && open.size > 0) entry.name = [...open.values()].pop()!;
+    const name = open?.innermost();
+    if (name !== undefined) entry.name = name;
     this[slot] = [kind, entry];
     try {
       return read();
@@ -123,7 +151,7 @@ export class RevisionState {
   aside<T>(ownMoves: boolean, read: () => T): T {
     const saved = [this.arrival, this.departure, this.format, this.openMoves] as const;
     [this.arrival, this.departure, this.format] = [null, null, null];
-    if (ownMoves) this.openMoves = { from: new Map(), to: new Map() };
+    if (ownMoves) this.openMoves = { from: new OpenRanges(), to: new OpenRanges() };
     try {
       return read();
     } finally {
@@ -135,8 +163,8 @@ export class RevisionState {
   moveRange(node: XmlNode): void {
     const open = node.name.startsWith("moveFrom") ? this.openMoves.from : this.openMoves.to;
     const id = at(node, "id") ?? "";
-    open.delete(id); // a reused id moves to the top
-    if (node.name.endsWith("Start")) open.set(id, at(node, "name") ?? "");
+    if (node.name.endsWith("Start")) open.start(id, at(node, "name") ?? "");
+    else open.end(id);
   }
 
   /** The formatting change of the w:r being read, or none: `from` holds the old properties as run keys. */
@@ -188,10 +216,9 @@ export class RevisionState {
 
   /** The formatting before a change, less what the model does not take (a size of 0): counted. */
   private from(old: Record<string, unknown>): Record<string, unknown> {
-    const entries = Object.entries(old);
-    const good = entries.filter(([key, value]) => Revisions.isFormatValue(key, value));
-    if (good.length < entries.length) this.unkept++;
-    return Object.fromEntries(good);
+    const { from, dropped } = Revisions.cleanFormat(old);
+    if (dropped) this.unkept++;
+    return from;
   }
 
   /** An entry from an element's attributes, its author and date held to what the model allows. Anything changed is counted. */

@@ -1,4 +1,6 @@
-import { decodePart, partIsRefused } from "../reader/part-xml";
+import { decodeExactly, decodePart, partIsRefused } from "../reader/part-xml";
+import { parseDom } from "../reader/odt/xml-dom";
+import { isWellFormed } from "../reader/well-formed";
 import { TemplateException } from "../exceptions";
 import { SourceArchive } from "../zip/source-archive";
 import { SECTION_KINDS, TemplateSection } from "./template-section";
@@ -100,6 +102,9 @@ export class DocxTemplate {
       if (xml !== null && xml.length > 0 && partIsRefused(xml)) {
         throw new TemplateException(`The template's ${what} part declares a DOCTYPE, which is refused.`);
       }
+      if (xml !== null && xml.length > 0 && !isCarriable(xml)) {
+        throw new TemplateException(`The template's ${what} part is not well-formed XML.`);
+      }
     }
 
     return new DocxTemplate(
@@ -154,6 +159,17 @@ export class DocxTemplate {
     }
 
     return styles.slice(0, close) + styleXml + styles.slice(close);
+  }
+}
+
+/** Whether a part can be copied into the output: one that is not well-formed makes the whole document unreadable. */
+function isCarriable(bytes: Uint8Array): boolean {
+  const xml = decodeExactly(bytes);
+  if (xml === null || !isWellFormed(xml)) return false;
+  try {
+    return parseDom(xml) !== null;
+  } catch {
+    return false;
   }
 }
 

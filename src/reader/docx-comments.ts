@@ -1,5 +1,6 @@
 import { Comments } from "../schema/comments";
-import type { DocComment, UnrepresentedNote } from "../schema/types";
+import { mapRuns } from "../schema/run-walk";
+import type { Block, Doc, DocComment, Run, UnrepresentedNote } from "../schema/types";
 import { NS_W } from "./shape-reader";
 import { at, descendants, textOf, type XmlNode } from "./xml";
 
@@ -40,7 +41,7 @@ export class DocxComments {
   /** A `w:r` => the ranges it is in; a `w:commentReference` => the comments it is the point of. */
   private runs = new Map<XmlNode, number[]>();
   private points = new Map<XmlNode, number[]>();
-  /** Comments some model run carries, and the ones dropped for overlapping too deep. */
+  /** Comments some run read so far carries, and the ones dropped for overlapping too deep. */
   private anchored = new Set<number>();
   private dropped = new Set<number>();
 
@@ -106,7 +107,13 @@ export class DocxComments {
     });
   }
 
-  /** The ids a run read from this `w:r` carries, or null. Recorded as anchored: ask only for a run the model keeps. */
+  /** Part of a `w:r`, read as a run of its own, is in the ranges the whole is. */
+  partOf(part: XmlNode, whole: XmlNode): void {
+    const positions = this.runs.get(whole);
+    if (positions !== undefined) this.runs.set(part, positions);
+  }
+
+  /** The ids a run read from this `w:r` carries, or null. */
   idsFor(r: XmlNode): string[] | null {
     const positions = this.runs.get(r);
     if (positions === undefined) return null;
@@ -121,13 +128,60 @@ export class DocxComments {
     return positions.length > 0 ? positions.map(idOf) : null;
   }
 
-  /** The model's `comments` once the body is read, in the part's order; and what was dropped or cut short. */
-  finish(): { comments: DocComment[]; unrepresented: UnrepresentedNote[] } {
+  /**
+   * The body's blocks with every range unbroken, and the comments its runs carry. A run may
+   * have been read without the ranges it is in (a bookmark's, another comment's point), and
+   * one that carried a comment may not have been kept (a code block holds none), so what
+   * counts is the finished model: a range covers every body run from its first to its last,
+   * and a comment no run carries is dropped. Linear: at most `MAX_PER_RUN` are open at once.
+   */
+  private settle(doc: Doc): { blocks: Block[]; anchored: Set<number> } {
+    const spans = new Map<number, { first: number; last: number }>();
+    const starting = new Map<number, number[]>();
+    let ordinal = 0;
+    mapRuns({ blocks: doc.blocks }, (run: Run, _path, where) => {
+      if (where !== "body") return run;
+      for (const id of run.comments ?? []) {
+        const span = spans.get(positionOf(id));
+        if (span !== undefined) span.last = ordinal;
+        else {
+          spans.set(positionOf(id), { first: ordinal, last: ordinal });
+          add(starting, ordinal, positionOf(id));
+        }
+      }
+      ordinal++;
+      return run;
+    });
+    const anchored = new Set<number>();
+    if (spans.size === 0) return { blocks: doc.blocks, anchored };
+
+    const open = new Set<number>();
+    ordinal = 0;
+    const { blocks } = mapRuns({ blocks: doc.blocks }, (run: Run, _path, where) => {
+      if (where !== "body") return run;
+      for (const position of starting.get(ordinal) ?? []) {
+        if (open.size >= Comments.MAX_PER_RUN) continue; // too deep: dropped
+        open.add(position);
+        anchored.add(position);
+      }
+      const ids = [...open].sort((a, b) => a - b).map(idOf);
+      for (const position of open) if (spans.get(position)!.last === ordinal) open.delete(position);
+      ordinal++;
+      const { comments, ...rest } = run;
+      if (ids.length > 0) return comments !== undefined ? { ...run, comments: ids } : { ...rest, comments: ids };
+      return comments !== undefined ? rest : run;
+    });
+    return { blocks, anchored };
+  }
+
+  /** The body's blocks and the model's `comments` once the body is read, in the part's order; and what was dropped or cut short. */
+  finish(doc: Doc): { blocks: Block[]; comments: DocComment[]; unrepresented: UnrepresentedNote[] } {
+    const { blocks, anchored } = this.settle(doc);
     const comments: DocComment[] = [];
     const cut: UnrepresentedNote[] = [];
     this.comments.forEach((c, position) => {
       const root = this.rootOf.get(position);
-      if (!this.anchored.has(root ?? position)) return;
+      if (!anchored.has(root ?? position)) return;
       if (c.truncated) cut.push({ where: `/comments/${comments.length}/text`, kind: "comment", count: 1 });
       comments.push({
         id: idOf(position),
@@ -140,7 +194,7 @@ export class DocxComments {
       });
     });
     const lost = this.inPart - comments.length;
-    return { comments, unrepresented: [...(lost > 0 ? [{ where: "/comments", kind: "comment", count: lost }] : []), ...cut] };
+    return { blocks, comments, unrepresented: [...(lost > 0 ? [{ where: "/comments", kind: "comment", count: lost }] : []), ...cut] };
   }
 
   /**
@@ -174,6 +228,7 @@ export class DocxComments {
 }
 
 const idOf = (position: number): string => `c${position + 1}`;
+const positionOf = (id: string): number => Number(id.slice(1)) - 1;
 
 function add<K>(map: Map<K, number[]>, key: K, value: number): void {
   const list = map.get(key);
@@ -185,17 +240,24 @@ function add<K>(map: Map<K, number[]>, key: K, value: number): void {
 function bodyOf(comment: XmlNode): { text: string; paraId: string | null } {
   const lines: string[] = [];
   let paraId: string | null = null;
-  for (const p of descendants(comment)) {
-    if (p.name !== "p" || p.ns !== NS_W) continue;
-    let line = "";
-    for (const node of descendants(p)) {
-      if (node.ns !== NS_W) continue;
-      if (node.name === "t") line += textOf(node);
-      else if (node.name === "tab") line += "\t";
-      else if (node.name === "br" || node.name === "cr") line += "\n";
+  // Each piece of text once, in the line of the paragraph nearest around it.
+  const walk = (node: XmlNode, line: number): void => {
+    for (const child of node.children) {
+      let own = line;
+      if (child.ns === NS_W && child.name === "p") {
+        own = lines.push("") - 1;
+        paraId = at(child, "paraId")?.toUpperCase() || null;
+      } else if (child.ns === NS_W && line >= 0) {
+        if (child.name === "t") {
+          lines[line] += textOf(child);
+          continue;
+        }
+        if (child.name === "tab") lines[line] += "\t";
+        else if (child.name === "br" || child.name === "cr") lines[line] += "\n";
+      }
+      walk(child, own);
     }
-    lines.push(line);
-    paraId = at(p, "paraId")?.toUpperCase() || null;
-  }
+  };
+  walk(comment, -1);
   return { text: lines.join("\n"), paraId };
 }

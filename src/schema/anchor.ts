@@ -1,4 +1,4 @@
-import { isNumeric, isPlainObject } from "../util";
+import { append, isNumeric, isPlainObject } from "../util";
 import type { AnchorPosition, DrawingAnchor, ValidationError } from "./types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -34,7 +34,7 @@ export const Anchor = {
     const errors: ValidationError[] = [];
     const unknown = unknownKeys(anchor, KEYS);
     if (unknown > 0) errors.push(error(path, `anchor takes horizontal, vertical, wrap and allowOverlap only (${unknown} other key${plural(unknown)})`));
-    for (const axis of AXES) if (has(anchor, axis)) errors.push(...validateAxis(anchor[axis], `${path}/${axis}`, axis));
+    for (const axis of AXES) if (has(anchor, axis)) append(errors, validateAxis(anchor[axis], `${path}/${axis}`, axis));
     if (has(anchor, "wrap") && !Anchor.WRAPS.includes(anchor.wrap)) {
       errors.push(error(`${path}/wrap`, `anchor wrap must be one of: ${Anchor.WRAPS.join(", ")}`, "anchor_wrap_invalid"));
     }

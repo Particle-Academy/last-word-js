@@ -1,5 +1,7 @@
 import { TemplateException } from "../exceptions";
-import { NamespaceScope, declaresDoctype, decodePart } from "../reader/part-xml";
+import { Xml } from "../helpers/xml";
+import { NamespaceScope, declaresDoctype, decodeExactly, decodePart } from "../reader/part-xml";
+import { isWellFormed } from "../reader/well-formed";
 import { isElement, parseDom, textContent, type DomElement } from "../reader/odt/xml-dom";
 import type { SourceArchive } from "../zip/source-archive";
 
@@ -265,7 +267,7 @@ function takePart(zip: SourceArchive, source: string, kind: SectionKind, carried
           `The template's ${kind} links to something outside the document that is not a web or mail link; a linked image would be fetched every time the document opens.`,
         );
       }
-      out += `<Relationship Id="${escapeAttr(id)}" Type="${REL_PREFIX}hyperlink" Target="${escapeAttr(rel.target)}" TargetMode="External"/>`;
+      out += `<Relationship Id="${Xml.attr(id)}" Type="${REL_PREFIX}hyperlink" Target="${Xml.attr(rel.target)}" TargetMode="External"/>`;
       continue;
     }
     if (rel.type !== "image") {
@@ -289,7 +291,7 @@ function takePart(zip: SourceArchive, source: string, kind: SectionKind, carried
       carried.mediaNames.set(from, name);
     }
     carried.media.set(name, zip.read(from)!);
-    out += `<Relationship Id="${escapeAttr(id)}" Type="${REL_PREFIX}image" Target="${escapeAttr(name.slice("word/".length))}"/>`;
+    out += `<Relationship Id="${Xml.attr(id)}" Type="${REL_PREFIX}image" Target="${Xml.attr(name.slice("word/".length))}"/>`;
   }
 
   return {
@@ -452,18 +454,20 @@ function rawUrlDecode(s: string): string {
 // ── XML ─────────────────────────────────────────────────────────────────────
 
 function dom(bytes: Uint8Array, what: string): Node {
-  const text = decodePart(bytes);
-  if (declaresDoctype(text)) {
+  if (declaresDoctype(decodePart(bytes))) {
     throw new TemplateException(`The template's ${what} part declares a DOCTYPE, which is refused.`);
   }
+  // Its bytes are copied into the output, so nothing the parser would forgive is let through.
+  const text = decodeExactly(bytes);
   try {
+    if (text === null || !isWellFormed(text)) throw new Error("not well-formed");
     return resolved(parseDom(text), new NamespaceScope(null, new Map([["xml", NS_XML]])));
   } catch {
     throw new TemplateException(`The template's ${what} part is not well-formed XML.`);
   }
 }
 
-/** The element with its names resolved. An undeclared prefix is refused: Word cannot open the file. */
+/** The element with its names resolved. An undeclared prefix, and one attribute under two prefixes, are refused: Word cannot open the file. */
 function resolved(source: DomElement, outer: NamespaceScope): Node {
   const scope = outer.inside(source.attrs);
   const lookup = (name: string): string => {
@@ -472,9 +476,13 @@ function resolved(source: DomElement, outer: NamespaceScope): Node {
     return ns ?? "";
   };
   const attrs: Node["attrs"] = [];
+  const seen = new Set<string>();
   for (const [key, value] of source.attrs) {
     if (key === "xmlns" || key.startsWith("xmlns:")) continue;
-    attrs.push({ ns: key.includes(":") ? lookup(key) : "", local: key.slice(key.indexOf(":") + 1), value });
+    const attr = { ns: key.includes(":") ? lookup(key) : "", local: key.slice(key.indexOf(":") + 1), value };
+    if (seen.has(`${attr.ns}|${attr.local}`)) throw new Error(`repeated attribute ${key}`);
+    seen.add(`${attr.ns}|${attr.local}`);
+    attrs.push(attr);
   }
   return {
     ns: lookup(source.name),
@@ -514,13 +522,4 @@ function plainAttr(el: Node, local: string): string {
 /** An on/off property: present and not `false` / `0` / `off`. */
 function isOn(el: Node | null): boolean {
   return el !== null && !["false", "0", "off"].includes(wAttr(el, "val").toLowerCase());
-}
-
-function escapeAttr(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
 }

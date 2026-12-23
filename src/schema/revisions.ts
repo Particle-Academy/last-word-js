@@ -1,5 +1,6 @@
-import { isPlainObject } from "../util";
+import { asText, isPlainObject } from "../util";
 import { has, objectOf } from "./anchor";
+import { BOX_EDGES, HEX, checkBorders, cleanBorders } from "./checks";
 import { Comments, isDisplayText } from "./comments";
 import { MAX_WALK_DEPTH, mapOwners } from "./run-walk";
 import type { Block, ValidationError } from "./types";
@@ -11,8 +12,6 @@ type Any = any;
 const MARK_GONE = Symbol("mark deleted");
 /** Marks a run `fromRead()` accepted away, for the sweep that removes it. */
 const GONE = Symbol("revision gone");
-
-const COLOR = /^#[0-9A-Fa-f]{6}$/;
 
 /**
  * Word tracked changes (revisions) in the model: the rules the validator holds them to, what
@@ -274,8 +273,20 @@ export const Revisions = {
     });
   },
 
-  /** Whether `format.from` may hold this value under this formatting key. */
-  isFormatValue: (key: string, value: unknown): boolean => fromValueOk(key, value),
+  /** Formatting as `format.from` may hold it, a border losing only what is wrong with it; and whether anything went. */
+  cleanFormat(from: Record<string, unknown>): { from: Record<string, unknown>; dropped: boolean } {
+    let dropped = false;
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(from)) {
+      const clean = key === "borders" && isPlainObject(value) ? cleanBorders(value) : { borders: value, dropped: 0 };
+      if (fromValueOk(key, clean.borders)) out[key] = clean.borders;
+      dropped ||= clean.dropped > 0 || !(key in out);
+    }
+    return { from: out, dropped };
+  },
+
+  /** Whether an owner of runs has anything a tracked change can be about: text, or a footnote mark. */
+  hasText,
 
   /** Whether a run is deleted or moved away from here. */
   isGone,
@@ -297,8 +308,8 @@ export const Revisions = {
     const count = (carrier: Any): Any => {
       for (const [kind, entry] of entriesOf(objectOf(carrier.revision) ?? {})) {
         if (objectOf(entry) === null) continue;
-        if (kind === "moveFrom" || kind === "moveTo") seen.move!.add(String(entry.name ?? ""));
-        else seen[kind]?.add(String(entry.id ?? ""));
+        if (kind === "moveFrom" || kind === "moveTo") seen.move!.add(asText(entry.name));
+        else seen[kind]?.add(asText(entry.id));
       }
       return carrier;
     };
@@ -314,8 +325,8 @@ export const Revisions = {
    * What the reader built, brought inside the rules: run once over the whole document, so ids
    * and move names can be judged across paragraphs. Nothing here drops text a revision carries.
    *
-   * - A move whose source or destination is missing, broken up or in a footnote, or whose two
-   *   texts differ, becomes what it is on its own: a deletion or an insertion.
+   * - A move whose source or destination is missing, broken up or in a footnote, whose source
+   *   was itself inserted or moved there, or whose two texts differ, becomes what it is on its own: a deletion or an insertion.
    * - Past the cap, revisions are accepted, as the default read accepts every one.
    * - Ids become r1, r2 ... in reading order. A move keeps its file name when that is a valid
    *   one used by one move, else becomes move1, move2 ...
@@ -336,7 +347,9 @@ export const Revisions = {
         moves.set(name, move);
         if (typeof run.text === "string") move.text[dir].push(run.text);
         const last = move[dir];
-        if (where !== "body" || has(run, "footnote") || (last !== null && last !== ordinal - 1)) move.ok = false;
+        // Text that arrived here and then moved away again is an arrival and a deletion.
+        const passing = kind === "moveFrom" && (has(run.revision, "insert") || has(run.revision, "moveTo"));
+        if (where !== "body" || passing || has(run, "footnote") || (last !== null && last !== ordinal - 1)) move.ok = false;
         move[dir] = ordinal;
       }
       return run;
@@ -436,7 +449,13 @@ export const Revisions = {
       },
     );
     if (over.size > 0) {
-      doc = mapOwners(doc, (owner) => (Array.isArray(owner.runs) ? { ...owner, runs: owner.runs.filter((run: Any) => run?.[GONE] !== true) } : owner));
+      doc = mapOwners(doc, (owner, path) => {
+        if (!Array.isArray(owner.runs)) return owner;
+        const { revision, ...rest } = { ...owner, runs: owner.runs.filter((run: Any) => run?.[GONE] !== true) };
+        if (revision === undefined || hasText(rest)) return revision === undefined ? rest : { ...rest, revision };
+        for (const kind of Object.keys(revision)) over.add(`${kind}|${path}`); // nothing left for it to be about
+        return rest;
+      });
     }
     return { doc, unkept: degraded.size + over.size + fields };
   },
@@ -525,7 +544,7 @@ function fromValueOk(key: string, value: Any): boolean {
     case "color":
     case "highlight":
     case "shading":
-      return typeof value === "string" && COLOR.test(value);
+      return typeof value === "string" && HEX.test(value);
     case "size":
     case "lineHeight":
       return number && value > 0;
@@ -541,7 +560,7 @@ function fromValueOk(key: string, value: Any): boolean {
     case "align":
       return ["left", "center", "right", "justify"].includes(value);
     case "borders":
-      return typeof value === "object" && value !== null;
+      return value !== undefined && checkBorders(value, "", "", BOX_EDGES).length === 0;
     default:
       return false;
   }
@@ -560,8 +579,9 @@ const isPara = (block: Any): boolean => block?.type === "paragraph" || block?.ty
 const runsOf = (owner: Any): Any[] => (Array.isArray(owner?.runs) ? owner.runs : []);
 const unmark = ({ [MARK_GONE]: _gone, ...rest }: Any): Any => rest;
 
+/** Deeper than any file nests, nothing is returned: text this walk never reached could be deleted text. */
 function acceptList(input: Any[], depth: number): (Any | null)[] {
-  if (depth > MAX_WALK_DEPTH) return input;
+  if (depth > MAX_WALK_DEPTH) return [];
   const blocks: (Any | null)[] = input.map((block) => (isPlainObject(block) ? acceptOne(block, depth) : block));
   blocks.forEach((block, i) => {
     if (!isPlainObject(block)) return;
@@ -635,7 +655,7 @@ function acceptOwner(owner: Any, depth: number): Any {
  * keeps the flag at the top level, where the caller may join it to the paragraph after the list.
  */
 function acceptItems(input: Any[], depth: number, top: boolean): Any[] {
-  if (depth > MAX_WALK_DEPTH) return input;
+  if (depth > MAX_WALK_DEPTH) return [];
   const items = input.map((one) => {
     if (!isPlainObject(one)) return one;
     const item = acceptOwner(one, depth);
