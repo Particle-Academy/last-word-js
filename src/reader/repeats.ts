@@ -1,3 +1,4 @@
+import { ByText, LONG } from "../helpers/by-text";
 import { isPlainObject } from "../util";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -17,6 +18,7 @@ export class Repeats {
   private spent = 0;
   private sizes = new WeakMap<object, number>();
   private used = new WeakSet<object>();
+  private texts = new ByText<number>();
 
   constructor(private readonly most: number = Repeats.DEFAULT_MAX_BYTES) {}
 
@@ -30,18 +32,32 @@ export class Repeats {
   /** A copy, charged even if it is the first: null when it would be past the budget. `more` is what goes around it. */
   again<T extends object>(content: T, more = 0): T | null {
     let size = this.sizes.get(content);
-    if (size === undefined) this.sizes.set(content, (size = jsonBytes(content)));
+    if (size === undefined) this.sizes.set(content, (size = jsonBytes(content, this.texts)));
     if (this.spent + size + more > this.most) return null;
     this.spent += size + more;
     return copyOf(content);
   }
 }
 
-/** The UTF-8 length of a value as compact JSON, without the bytes of any image in it: repeats share those. */
-export function jsonBytes(value: unknown): number {
+/**
+ * The UTF-8 length of a value as compact JSON, without the bytes of any image in it: repeats
+ * share those. A long text is measured once, in `texts`, and never in the JSON built here:
+ * thousands of runs may share one link target, and all of them together fit in no string.
+ */
+export function jsonBytes(value: unknown, texts = new ByText<number>()): number {
+  let long = 0;
   const json = JSON.stringify(value, function (this: Any, key, one) {
-    return key === "src" && this.type === "image" ? "" : one;
+    if (key === "src" && this.type === "image") return "";
+    if (typeof one !== "string" || one.length < LONG) return one;
+    let size = texts.get(one);
+    if (size === undefined) texts.add(one, (size = utf8(JSON.stringify(one)) - 2)); // its quotes are in the JSON
+    long += size;
+    return "";
   });
+  return long + utf8(json);
+}
+
+function utf8(json: string): number {
   let bytes = 0;
   for (let i = 0; i < json.length; i++) {
     const code = json.charCodeAt(i);

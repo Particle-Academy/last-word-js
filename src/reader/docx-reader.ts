@@ -10,7 +10,7 @@
  */
 
 import { base64Encode } from "../helpers/image-size";
-import { ByText } from "../helpers/by-text";
+import { ByText, LONG } from "../helpers/by-text";
 import type { Block, Doc, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
@@ -269,6 +269,7 @@ export class DocxReader {
   /** For `bandId()`: each band's number, and each content's. */
   private bandIds = new WeakMap<object, number>();
   private bandContents = new Map<string, number>();
+  private bandTexts = new ByText<number>();
 
   /** How deep the `mc:AlternateContent` being read is nested, in paragraphs and runs. */
   private mcDepth = 0;
@@ -359,6 +360,7 @@ export class DocxReader {
     this.bandImages = new ByText();
     this.bandCache = new Map();
     this.bandContents = new Map();
+    this.bandTexts = new ByText();
     this.bandIds = new WeakMap();
     this.mcDepth = 0;
     this.inTextBox = false;
@@ -521,13 +523,15 @@ export class DocxReader {
     }
   }
 
-  /** What tells two header or footer models apart: one number per distinct content. An image is in it as its number, never as its bytes. */
+  /** What tells two header or footer models apart: one number per distinct content. A long text, such as an image or a link target, is in it as its number. */
   private bandId(band: object): number {
     let id = this.bandIds.get(band);
     if (id === undefined) {
-      const pictures = this.bandImages;
-      const json = JSON.stringify(band, function (this: Any, key, one) {
-        return key === "src" && this.type === "image" ? pictures.get(one) : one;
+      const json = JSON.stringify(band, (_key, one) => {
+        if (typeof one !== "string" || one.length < LONG) return one;
+        let n = this.bandTexts.get(one);
+        if (n === undefined) this.bandTexts.add(one, (n = this.bandTexts.size));
+        return n; // no text is a number, so the two are never confused
       });
       id = this.bandContents.get(json) ?? this.bandContents.size;
       this.bandContents.set(json, id);

@@ -509,7 +509,8 @@ export function splitColumns(total: number, count: number, weights?: number[] | 
 
 export class DocxWriter {
   private rels: Rel[] = [];
-  private hyperlinkIds = new Map<string, string>();
+  /** Each external link target of the part being written => its one relationship. */
+  private hyperlinkIds = new ByText<string>();
   /** Each distinct picture once, however many drawings show it; how many pictures were drawn; and each one's file, by its `src` and by its bytes. */
   private media: MediaFile[] = [];
   private pictures = 0;
@@ -578,7 +579,7 @@ export class DocxWriter {
    * `word/_rels/footnotes.xml.rels`, with the hyperlink ids they dedupe on.
    */
   private footnoteRels: Rel[] = [];
-  private footnoteHyperlinkIds = new Map<string, string>();
+  private footnoteHyperlinkIds = new ByText<string>();
 
   /** True while a footnote's blocks render: a footnote run inside one renders as nothing. */
   private inFootnote = false;
@@ -718,7 +719,7 @@ export class DocxWriter {
    */
   private blocksBandXml(name: string, kind: BandKind, blocks: Block[]): string {
     const [rels, hyperlinkIds] = [this.rels, this.hyperlinkIds];
-    [this.rels, this.hyperlinkIds] = [[], new Map()];
+    [this.rels, this.hyperlinkIds] = [[], new ByText()];
     this.inBand = true;
     let content: string;
     try {
@@ -976,7 +977,7 @@ export class DocxWriter {
       // the default's colours.
       this.rels.push({ id: "rId3", type: REL_THEME, target: "theme/theme1.xml", external: false });
     }
-    this.hyperlinkIds = new Map();
+    this.hyperlinkIds = new ByText();
     this.media = [];
     this.pictures = 0;
     this.mediaOf = new ByText();
@@ -990,7 +991,7 @@ export class DocxWriter {
     this.revisionId = 0;
     this.moveRanges = new MoveRanges(doc);
     this.footnoteRels = [];
-    this.footnoteHyperlinkIds = new Map();
+    this.footnoteHyperlinkIds = new ByText();
     this.inFootnote = false;
     this.inBand = false;
     this.inTextBox = false;
@@ -1600,7 +1601,7 @@ export class DocxWriter {
     if (existing) return existing;
     const id = this.nextRelId();
     this.rels.push({ id, type: REL_HYPERLINK, target: url, external: true });
-    this.hyperlinkIds.set(url, id);
+    this.hyperlinkIds.add(url, id);
     return id;
   }
 

@@ -1,11 +1,11 @@
 /** Texts at least this long are told apart below: an engine may hash one of them by its length alone. */
-const LONG = 4096;
+export const LONG = 4096;
 
 /** One text, or where the texts below differ: the unit at `at` leads on to each. */
 type Node<T> = { text: string; value: T } | { at: number; next: Map<number, Node<T>> };
 
 /**
- * A map by text for keys that are long and much alike, such as pictures as data URLs. A `Map`
+ * A map by text for keys that are long and much alike, such as pictures as data URLs or long link targets. A `Map`
  * may compare such a key with every other of its length, in full, at each lookup. Here a
  * lookup reads one unit for each place where the keys are known to differ, then compares with
  * the one key left, in full, so two texts are never taken for each other. That comparison is
