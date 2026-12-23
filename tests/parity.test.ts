@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { Agent, unzipSync } from "../src";
 import chartCases from "../test/fixtures/charts.json";
 import namedImagesFixture from "../test/fixtures/named-images.json";
-import { perDrawing } from "./support/stored-once";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const namedImages = namedImagesFixture as any;
@@ -411,7 +410,7 @@ describe.skipIf(!HAS_PHP)("cross-engine writer parity (PHP vs TS)", () => {
 
     return {
       phpParts: unzipSync(new Uint8Array(readFileSync(phpOut))),
-      tsParts: perDrawing(unzipSync(Agent.toBytes(doc))),
+      tsParts: unzipSync(Agent.toBytes(doc)),
     };
   };
 
@@ -584,7 +583,7 @@ describe.skipIf(!HAS_PHP)("cross-engine writer parity (PHP vs TS)", () => {
       writeFileSync(optionsFile, JSON.stringify({ images: namedImages.images }));
       php([PHP_SCRIPT, docFile, phpOut, optionsFile]);
       const phpParts = unzipSync(new Uint8Array(readFileSync(phpOut)));
-      const tsParts = perDrawing(unzipSync(Agent.toBytes(doc, { images: namedImages.images })));
+      const tsParts = unzipSync(Agent.toBytes(doc, { images: namedImages.images }));
 
       expect(Object.keys(tsParts).sort(), "the two engines wrote different part sets").toEqual(Object.keys(phpParts).sort());
       expect(Object.keys(phpParts).some((p) => p.startsWith("word/media/")), "no image was written").toBe(true);

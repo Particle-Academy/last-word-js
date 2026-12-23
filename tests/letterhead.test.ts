@@ -48,7 +48,6 @@ const withImage = (name: string, bytes: Uint8Array): Record<string, string | Uin
   [`word/media/${name}`]: bytes,
 });
 const headerOnly = (inner: string, relations: string | null = null): Record<string, string | null> => ({ "word/header1.xml": hdr(inner), "word/_rels/header1.xml.rels": relations });
-const UNDECLARED = { "a header with an undeclared prefix": { "word/header1.xml": hdr("<q:p/>") } };
 const HOSTILE: Record<string, Record<string, string | Uint8Array | null>> = {
   "a DOCTYPE in the header": { "word/header1.xml": `<!DOCTYPE x [<!ENTITY e "x">]>${hdr("<w:p/>").replace('<?xml version="1.0"?>', "")}` },
   "a header that does not parse": { "word/header1.xml": hdr("<w:p>") },
@@ -78,6 +77,7 @@ const inHeader = (inner: string): Record<string, string> => ({ "word/header1.xml
 /** Parts Word cannot open. A template's are copied as they are, so each is refused. */
 const MALFORMED: Record<string, Record<string, string | Uint8Array>> = {
   "a bare ampersand": inHeader(`<w:p>${text("R & D")}</w:p>`),
+  "a prefix nobody declared": inHeader("<q:p/>"),
   "an entity nobody declared": inHeader(`<w:p>${text("a&nbsp;b")}</w:p>`),
   "a reference to no character": inHeader(`<w:p>${text("&#0;")}</w:p>`),
   "a bare ampersand in an attribute": inHeader('<w:p w:rsidR="a&b"/>'),
@@ -142,7 +142,7 @@ describe("templateParts: a customer's letterhead", () => {
   });
 
   it("refuses a hostile letterhead rather than carrying it", () => {
-    for (const [name, over] of Object.entries({ ...HOSTILE, ...UNDECLARED })) {
+    for (const [name, over] of Object.entries(HOSTILE)) {
       expect(() => Agent.toBytes(doc(), { template: letterhead(over), templateParts: ALL }), name).toThrow(TemplateException);
     }
   });

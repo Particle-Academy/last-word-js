@@ -6,7 +6,6 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Agent, ImageRefused, SchemaException, unzipSync } from "../src";
 import { blockSchema } from "./support/json-schema";
-import { perDrawing } from "./support/stored-once";
 
 /**
  * Named images (CC-fancy-0039): the HOST registers images with the writer --
@@ -26,7 +25,7 @@ import { perDrawing } from "./support/stored-once";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE_SHA256 = "fdeebc4e1fca2c53d89a54bf4c98fbe95d1656cabc354d2a03803b44428679c6";
+const FIXTURE_SHA256 = "9a897c6e2367fb66a20945e921d2f619f66eef835b501a362b41f21cf5fa9092";
 const FIXTURE_PATH = join(__dirname, "..", "test", "fixtures", "named-images.json");
 const fixture: Any = JSON.parse(readFileSync(FIXTURE_PATH, "utf8"));
 const options = (): Any => ({ images: fixture.images });
@@ -53,9 +52,9 @@ describe("named images", () => {
     expect(sha256(readFileSync(FIXTURE_PATH, "utf8").replace(/\r\n/g, "\n"))).toBe(FIXTURE_SHA256);
   });
 
-  it.each(CASES)("writes every part of %s exactly as the PHP engine does (the shared hashes), a repeated picture stored once", (name) => {
+  it.each(CASES)("writes every part of %s exactly as the PHP engine does (the shared hashes)", (name) => {
     const c = fixture.cases[name];
-    const parts = perDrawing(unzipSync(Agent.toBytes(c.doc, options())));
+    const parts = unzipSync(Agent.toBytes(c.doc, options()));
     expect(Object.keys(parts).sort()).toEqual(c.partNames);
     for (const [part, hash] of Object.entries(c.parts as Record<string, string>)) {
       expect(sha256(parts[part]!), `${name}: ${part}`).toBe(hash);
