@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
 import { Agent, unzipSync } from "../../src";
+import { perDrawing } from "./stored-once";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -88,7 +89,7 @@ export function sameFiles(cases: { name: string; doc: Any; options?: Any; read?:
   const files = cases.map((c, i) => {
     expect(written[i].error, c.name).toBeUndefined();
     const ours = Agent.toBytes(c.doc, c.options);
-    const [mine, theirs] = [partsOf(ours), partsOf(unb64(written[i].bytes))];
+    const [mine, theirs] = [perDrawing(partsOf(ours)), partsOf(unb64(written[i].bytes))];
     expect(Object.keys(mine), c.name).toEqual(Object.keys(theirs));
     // Around the first difference, not the whole part: the parts are one long line.
     for (const name of Object.keys(theirs)) {

@@ -17,7 +17,7 @@ import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
 import { foldCase } from "../schema/run-walk";
 import { NS_W, asBox, branch, readVml, readWsp, type ReadShape } from "./shape-reader";
-import { Repeats } from "./repeats";
+import { Repeats, jsonBytes } from "./repeats";
 import { DocxComments } from "./docx-comments";
 import { MOVE_RANGES, RevisionState, countInto, markDeleted, mayHoldRevisions, revisionElements, unkeptElements } from "./tracked-changes";
 import { TrackedChangesRefused } from "../exceptions";
@@ -28,10 +28,10 @@ import { Schema } from "../schema/schema";
 import { HEX, cleanBorders } from "../schema/checks";
 import { append } from "../util";
 import { columnCount, columnTextTwips, fitColumns, textTwips } from "../schema/columns";
-import { nestingError } from "../schema/nesting";
+import { readWithinNesting } from "../schema/nesting";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
 import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
-import { NS_C, readChart } from "./chart-reader";
+import { NS_C, NS_CHARTEX, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
 import { phpInt, phpTrim } from "./structure";
 
@@ -126,6 +126,8 @@ interface OpenField {
   text: string;
   /** The w:r its cached result began in, whose formatting it takes. */
   from: XmlNode | null;
+  /** It began inside a deletion, so its result is deleted text as a whole. */
+  deleted: boolean;
 }
 
 /** One paragraph, before it is decided what block it is. */
@@ -195,6 +197,9 @@ interface SectionPlan {
   notes: UnrepresentedNote[];
 }
 
+/** Where what a header or footer part could not keep is, until it is known which one it is shown as. */
+const BAND = "band";
+
 /** A deleted paragraph mark in a read that accepts it: carried until the paragraph joins the next. */
 const ACCEPTED_MARK: Revision = { delete: { id: "accepted", author: Revisions.UNKNOWN_AUTHOR } };
 
@@ -205,8 +210,8 @@ export class DocxReader {
   /** Whether a paragraph was read whose deleted mark the default read must still accept. */
   private marksGone = false;
 
-  /** `refuseTrackedChanges` throws on a file that holds any; `preserveTrackedChanges` keeps them in the model. */
-  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean } = {}) {}
+  /** `refuseTrackedChanges` throws on a file that holds any; `preserveTrackedChanges` keeps them in the model; `maxRepeatedBytes`: see `Repeats`. */
+  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean; maxRepeatedBytes?: number } = {}) {}
 
   private parts: Record<string, Uint8Array> = {};
   private rels = new Map<string, RelInfo>();
@@ -229,7 +234,7 @@ export class DocxReader {
   private footnoteRels = new Map<string, RelInfo>();
 
   /** A footnote's blocks once read, by id: a footnote referenced twice is read once. */
-  private footnoteCache = new Map<string, Block[]>();
+  private footnoteCache = new Map<string, { blocks: Block[]; repeat: { blocks: Block[]; changes: number } | null }>();
 
   /** The document's review comments, or null without a comments part. */
   private comments: DocxComments | null = null;
@@ -244,11 +249,12 @@ export class DocxReader {
    */
   private inBand = false;
 
-  /** Image bytes taken into header/footer blocks so far, against the media total cap. */
+  /** Bytes of the distinct images taken into header/footer blocks so far, against the media total cap, and which they are. */
   private bandMediaBytes = 0;
+  private bandImages = new Set<string>();
 
-  /** A band part once read, by part and model key. */
-  private bandCache = new Map<string, Record<string, unknown> | null>();
+  /** A band part once read, by part: what it holds, null when that is nothing or it could not be read, and what it could not keep. */
+  private bandCache = new Map<string, { band: Record<string, unknown> | null; notes: UnrepresentedNote[]; told: Set<string> }>();
 
   /** For `bandId()`: each band's number, and each content's. */
   private bandIds = new WeakMap<object, number>();
@@ -273,7 +279,13 @@ export class DocxReader {
   private bookmarksSeen = new Set<string>();
   private bookmarkIds = new Set<string>();
 
-  /** What sections and footnote marks have taken of content the file holds once. */
+  /** A chart part once read, by part: null when it could not be. */
+  private charts = new Map<string, ReturnType<typeof readChart>>();
+
+  /** A media part as its data URL, by part: a picture shown often is one string. */
+  private imageUrls = new Map<string, string>();
+
+  /** What sections, footnote marks and drawings have taken of content the file holds once. */
   private repeats = new Repeats();
 
   private tocCount = 0;
@@ -324,11 +336,14 @@ export class DocxReader {
     this.noted = new Map();
     this.bookmarksSeen = new Set();
     this.bookmarkIds = new Set();
-    this.repeats = new Repeats();
+    this.repeats = new Repeats(this.options.maxRepeatedBytes);
+    this.charts = new Map();
+    this.imageUrls = new Map();
     this.tocCount = 0;
     this.tocScans = 0;
     this.inBand = false;
     this.bandMediaBytes = 0;
+    this.bandImages = new Set();
     this.bandCache = new Map();
     this.bandContents = new Map();
     this.bandIds = new WeakMap();
@@ -341,7 +356,9 @@ export class DocxReader {
     this.sectionCursor = 0;
     this.sectionTargets = { header: {}, footer: {} };
     const { page: first, degraded } = fitPage(this.readPage(sections[0], root) ?? {});
-    for (const key of Schema.PAGE_BANDS) if (first[key] !== undefined) this.repeats.take(first[key] as object, true); // its first use: always there
+    const over: UnrepresentedNote[] = [];
+    this.placeBands({}, first, first, over);
+    for (const note of over) this.report(note);
     const page = Object.keys(first).length > 0 ? first : null;
     this.contentWidth = columnTextTwips(page?.columns, contentWidthOf(sections[0]));
     this.sectionColumns = columnCount(page?.columns);
@@ -377,10 +394,8 @@ export class DocxReader {
     if (this.unrepresented.length > 0) doc.unrepresented = this.unrepresented;
     // A .dotx reads exactly like its .docx twin, and says so.
     if (kind === TEMPLATE) (doc as Any).sourceKind = TEMPLATE;
-    // Every wrapper the writer adds that the file did not have counts: past the limit it could not be read back.
-    if (nestingError(doc, true) !== null) refuse();
 
-    return doc;
+    return readWithinNesting(doc);
   }
 
   /** Every revision in the package's Word parts, by kind. */
@@ -479,7 +494,7 @@ export class DocxReader {
   private placeBands(from: Record<string, unknown>, to: Record<string, unknown>, into: Record<string, unknown>, notes: UnrepresentedNote[]): void {
     for (const key of Schema.PAGE_BANDS) {
       if (into[key] === undefined) continue;
-      const band = this.repeats.take(into[key] as object, true);
+      const band = this.repeats.take(into[key] as object);
       if (band !== null) {
         into[key] = band;
         continue;
@@ -691,11 +706,22 @@ export class DocxReader {
     return node !== undefined && toggleOn(at(node, "val"));
   }
 
-  /** `readBandPart()`, once per part and key: a part several sections share is read, and reported, once. */
+  /** `readBandPart()`, once per part: one that several sections share is read once, and reported once for each key it is shown as. */
   private bandPartOnce(partName: string, key: string): Record<string, unknown> | null {
-    const id = `${partName}|${key}`;
-    if (!this.bandCache.has(id)) this.bandCache.set(id, this.readBandPart(partName, key));
-    return this.bandCache.get(id)!;
+    let part = this.bandCache.get(partName);
+    if (part === undefined) {
+      const [unrepresented, noted] = [this.unrepresented, this.noted];
+      [this.unrepresented, this.noted] = [[], new Map()];
+      try {
+        part = { band: this.readBandPart(partName), notes: this.unrepresented, told: new Set() };
+      } finally {
+        [this.unrepresented, this.noted] = [unrepresented, noted];
+      }
+      this.bandCache.set(partName, part);
+    }
+    if (!part.told.has(key)) for (const note of part.notes) this.report({ ...note, where: note.where === BAND ? `/page/${key}` : note.where });
+    part.told.add(key);
+    return part.band;
   }
 
   /**
@@ -705,16 +731,16 @@ export class DocxReader {
    * become left/center/right; a field that is a token becomes it and its cached result is
    * skipped, any other field keeps its cached result as text. Mirrors PHP `parseBandPart()`.
    */
-  private readBandPart(partName: string, key: string): Record<string, unknown> | null {
+  private readBandPart(partName: string): Record<string, unknown> | null {
     const xml = this.partText(partName);
     const root = xml ? parseXml(xml) : null;
     if (root === null) return null;
 
     const [images, extra] = bandOverflow(root);
     if ((images > 0 || extra > 0) && this.parts[partName]!.length <= PART_LIMIT) {
-      return this.readBlocksBand(root, partName, key, images);
+      return this.readBlocksBand(root, partName, images);
     }
-    this.noteBand(key, images, extra, 0);
+    this.noteBand(images, extra, 0);
     const p = el(root, "p");
     if (!p) return null;
 
@@ -761,7 +787,7 @@ export class DocxReader {
           let taken = branch(child);
           if (taken === null) {
             taken = el(child, "Choice") ?? null;
-            if (taken !== null) this.note(`/page/${key}`, "shape");
+            if (taken !== null) this.note(BAND, "shape");
           }
           if (taken !== null) walk(taken);
         }
@@ -801,29 +827,30 @@ export class DocxReader {
    * reported: pictures that did not become image blocks as `image`, charts as `chart`. A
    * page break is dropped: it means nothing in a running header.
    */
-  private readBlocksBand(root: XmlNode, partName: string, key: string, pictures: number): Record<string, unknown> | null {
+  private readBlocksBand(root: XmlNode, partName: string, pictures: number): Record<string, unknown> | null {
     const rels = this.rels;
     const slash = partName.lastIndexOf("/") + 1;
     this.rels = this.loadRels(`${partName.slice(0, slash)}_rels/${partName.slice(slash)}.rels`);
     this.inBand = true;
-    this.shapeWhere = `/page/${key}`;
+    this.shapeWhere = BAND;
     const count = { images: 0, charts: 0 };
     let blocks: Block[];
     try {
-      blocks = bandBlocksOnly(this.parseBlocks(root, {}), count);
+      // Its tracked changes are accepted here; the empty paragraph a deleted mark joined is the container's own.
+      blocks = bandBlocksOnly(Revisions.accepted(this.parseBlocks(root, {})), count).filter((block) => !(block.type === "paragraph" && block.runs.length === 0));
     } finally {
       this.rels = rels;
       this.inBand = false;
       this.shapeWhere = "/blocks";
     }
-    this.noteBand(key, Math.max(0, pictures - count.images - count.charts), 0, count.charts);
+    this.noteBand(Math.max(0, pictures - count.images - count.charts), 0, count.charts);
     return blocks.length === 0 ? null : { blocks };
   }
 
   /** What a header or footer held that the model could not (last-word#5). */
-  private noteBand(key: string, images: number, blocks: number, charts: number): void {
+  private noteBand(images: number, blocks: number, charts: number): void {
     for (const [kind, count] of [["image", images], ["nested-block", blocks], ["chart", charts]] as const) {
-      if (count > 0) this.report({ where: `/page/${key}`, kind, count });
+      if (count > 0) this.report({ where: BAND, kind, count });
     }
   }
 
@@ -951,20 +978,34 @@ export class DocxReader {
         // the writer puts the mark in a paragraph of its own before a note that
         // opens with a table, and closes one that ends with a table with an
         // empty one, and neither is the author's.
-        this.footnoteCache.set(id, this.revisions.aside(true, () => this.parseBlocks(node, {})).filter((block) => !isEmptyParagraph(block)));
+        const read = this.revisions.aside(true, () => this.parseBlocks(node, {}));
+        const blocks = this.preserving ? read : Revisions.accepted(read);
+        // One a deleted mark joins is where that joining stops, so it stays while the mark does.
+        this.footnoteCache.set(id, { blocks: blocks.filter((block, i) => !isEmptyParagraph(block) || (blocks[i - 1] as Any)?.revision?.delete !== undefined), repeat: null });
       } finally {
         this.rels = rels;
         this.inFootnote = false;
         this.inTextBox = inTextBox;
       }
     }
-    const blocks = this.footnoteCache.get(id)!;
-    if (blocks.length === 0) return null;
-    // A copy each time: a footnote referenced twice must not be one object
-    // shared between two runs of the model.
-    const own = this.repeats.take(blocks, false);
-    if (own === null) this.note("/blocks", "layout-not-preserved"); // more copies than the model may hold: its mark goes
-    return own === null ? null : { text: "", footnote: { blocks: own } };
+    const note = this.footnoteCache.get(id)!;
+    if (note.blocks.length === 0) return null;
+    if (note.repeat === null) {
+      // The first mark keeps the note's tracked changes. Every other holds it with them
+      // accepted, so writing the document back does not make each change twice.
+      const { blocks, counts } = Revisions.acceptBlocks(note.blocks);
+      const changes = counts.reduce((a, b) => a + b, 0);
+      note.repeat = { blocks: changes === 0 ? note.blocks : blocks.filter((block): block is Block => block !== null && !isEmptyParagraph(block)), changes };
+      return { text: "", footnote: { blocks: note.blocks } };
+    }
+    if (note.repeat.blocks.length === 0) return null;
+    const own = this.repeats.again(note.repeat.blocks);
+    if (own === null) {
+      this.note("/blocks", "layout-not-preserved"); // more than the model may repeat: its mark goes
+      return null;
+    }
+    this.revisions.unkept += note.repeat.changes;
+    return { text: "", footnote: { blocks: own } };
   }
 
   private loadNumbering(): Map<string, boolean> {
@@ -1042,6 +1083,7 @@ export class DocxReader {
     // Word's cached entries, which the toc block regenerates, so they are skipped.
     let tocUntil: { index: number; end: XmlNode } | null = null;
     const children = this.blockChildren(container);
+    let joining = false; // the paragraph before this one has a deleted mark
     for (const [index, node] of children.entries()) {
       if (sectionEnded) endSection();
       // After this paragraph, whatever it turns out to hold.
@@ -1096,6 +1138,8 @@ export class DocxReader {
       }
 
       const p = this.parseParagraph(node);
+      const joined = joining;
+      joining = p.revision?.delete !== undefined;
       // A paragraph that only carries a section break is not the author's.
       if (sectionEnded && p.runs.length === 0 && p.images.length === 0 && !p.pageBreak && p.numPr === null && !p.bottomBorder) continue;
 
@@ -1131,7 +1175,9 @@ export class DocxReader {
           codeBuf = [];
           codeLang = p.codeLanguage;
         }
-        codeBuf.push(plainText(this.plainRuns(p)));
+        const line = plainText(this.plainRuns(p));
+        if (joined && codeBuf.length > 0) codeBuf[codeBuf.length - 1] += line;
+        else codeBuf.push(line);
         continue;
       }
       if (isQuote) {
@@ -1141,6 +1187,9 @@ export class DocxReader {
         continue;
       }
       flushAll();
+      if (joined && this.inBand && p.runs.length === 0 && p.images.length === 0 && !p.bottomBorder && p.revision === null) {
+        blocks.push({ type: "paragraph", runs: [], ...p.props } as Block); // where the joining stops
+      }
       if (split) {
         // The paragraph between breaks, each break a block; its pictures and any page break
         // follow, as for a paragraph that does not split.
@@ -1149,7 +1198,7 @@ export class DocxReader {
         p.segments!.forEach((runs, k) => {
           if (k > 0) blocks.push({ type: "columnBreak" } as Block);
           if (runs.length > 0) append(blocks, this.paragraphBlocks({ ...p, runs, images: [], pageBreak: false, revision: k === last ? p.revision : null }));
-          else if (k === last) this.revisions.unkept += revisionCount(p);
+          else if (k === last) this.dropRevision(p);
         });
         append(blocks, p.images);
         if (p.pageBreak) blocks.push({ type: "pageBreak" });
@@ -1172,7 +1221,7 @@ export class DocxReader {
     // A paragraph with nothing to show carries no revision: its mark's insertion is accepted.
     // A read that accepts them all joins the paragraph by its mark, whatever its runs are.
     const kept = p.revision !== null && (text !== "" || ((shown || p.images.length === 0) && (this.preserving ? Revisions.hasText(p) : p.runs.length > 0)));
-    if (!kept) this.revisions.unkept += revisionCount(p);
+    if (!kept) this.dropRevision(p);
     const revision = kept ? { revision: p.revision } : {};
     if (bare && p.pageBreak) return [{ type: "pageBreak" }];
     const blocks: Block[] = [];
@@ -1199,8 +1248,9 @@ export class DocxReader {
   private paragraphPart(p: XmlNode, end: XmlNode, before: boolean): Block[] {
     const read = this.parseParagraph(this.partAround(p, end, before));
     if (read.segments !== null) this.note("/blocks", "layout-not-preserved", read.segments.length - 1);
-    if (!hasContent(read.runs) && read.images.length === 0 && !read.pageBreak) {
-      this.revisions.unkept += revisionCount(read);
+    // A comment's point or a bookmark has no text, and is something all the same.
+    if (read.runs.length === 0 && read.images.length === 0 && !read.pageBreak) {
+      this.dropRevision(read);
       return [];
     }
     return this.paragraphBlocks({ ...read, level: null });
@@ -1277,7 +1327,16 @@ export class DocxReader {
     if (tag === SDT_TAG_QUOTE) return [{ type: "quote", blocks: this.parseBlocks(content, { insideQuote: true }) }];
     const block: Any = { type: "code" };
     if (tag.length > SDT_TAG_CODE.length + 1) block.language = tag.slice(SDT_TAG_CODE.length + 1);
-    block.text = els(content, "p").map((p) => plainText(this.plainRuns(this.parseParagraph(p)))).join("\n");
+    let joined = false;
+    const lines: string[] = [];
+    for (const node of els(content, "p")) {
+      const p = this.parseParagraph(node);
+      const line = plainText(this.plainRuns(p));
+      if (joined) lines[lines.length - 1] += line;
+      else lines.push(line);
+      joined = p.revision?.delete !== undefined;
+    }
+    block.text = lines.join("\n");
     return [block as Block];
   }
 
@@ -1289,9 +1348,14 @@ export class DocxReader {
   /** A paragraph's own revision; in a read that accepts them, only that its mark is deleted. */
   private paragraphRevision(pPr: XmlNode | undefined): Revision | null {
     if (this.preserving) return this.revisions.ofParagraph(pPr, paragraphPropsFrom);
-    if (this.options.preserveTrackedChanges === true || this.inBand || this.inTextBox || !markDeleted(pPr)) return null;
-    this.marksGone = true;
+    if (!markDeleted(pPr)) return null;
+    if (!this.inBand && !this.inTextBox) this.marksGone = true; // those two are accepted as they are read
     return ACCEPTED_MARK;
+  }
+
+  /** A paragraph's own revision with nothing in the model to be about: accepted, and counted by a read that keeps them. */
+  private dropRevision(p: Paragraph): void {
+    if (this.preserving) this.revisions.unkept += Object.keys(p.revision ?? {}).length;
   }
 
   // ── Reports ──────────────────────────────────────────────────────────────
@@ -1392,7 +1456,7 @@ export class DocxReader {
     this.contentWidth = innerTwips(shape);
     try {
       // Without the empty paragraphs, as a footnote is read: the writer closes a box with one.
-      return Shapes.flatten(this.revisions.aside(false, () => this.parseBlocks(content, {}))).filter((block) => !isEmptyParagraph(block));
+      return Shapes.flatten(Revisions.accepted(this.revisions.aside(false, () => this.parseBlocks(content, {})))).filter((block) => !isEmptyParagraph(block));
     } finally {
       [this.inTextBox, this.contentWidth] = [inside, width];
     }
@@ -1468,6 +1532,7 @@ export class DocxReader {
         }
         case "fldSimple": {
           const token = fieldToken(at(child, "instr") ?? "");
+          const live = this.preserving && !this.revisions.deleted;
           const inner = this.parseInline(child, link, state);
           if (token === "") {
             append(runs, inner);
@@ -1476,7 +1541,12 @@ export class DocxReader {
           if (!this.inBand) {
             // In body text an allow-listed field is a field run, its cached result the text.
             const notes = inner.filter(isNoteRun); // a field shows text: a footnote mark in it goes after it
-            const shown = inner.filter((piece) => piece[BOOKMARK] === undefined && !isNoteRun(piece));
+            const shown = inner.filter((piece) => {
+              if (piece[BOOKMARK] !== undefined || isNoteRun(piece)) return false;
+              if (!live || !Revisions.isGone(piece)) return true;
+              this.revisions.unkept++; // deleted text in a live field's result: the field shows what is left
+              return false;
+            });
             const { [COLUMN_BREAK]: _column, comments: _comments, ...own } = shown[0] ?? { text: "", ...(this.preserving ? this.revisions.current(false) : {}) };
             // One run for all of them, so it is in every range any of them is in.
             const ids = [...new Set(shown.flatMap((piece) => piece.comments ?? []))];
@@ -1596,7 +1666,7 @@ export class DocxReader {
         continue;
       }
       if (child.name === "fldChar" || child.name === "instrText") {
-        const done = state.fieldsOff ? null : bodyField(child, state);
+        const done = state.fieldsOff ? null : bodyField(child, state, deleted);
         if (done === null) continue;
         flush();
         if (done.token !== null) out.push(this.fieldRun({ ...this.runWith(done.text, done.from ?? r, link), ...carried(), field: done.token }));
@@ -1609,6 +1679,10 @@ export class DocxReader {
           if (state.field !== null) break; // a header field's cached result, or its instruction's own text
           const open = capturing(state);
           if (open === false) break; // an instruction's own text, not the document's
+          if (open !== null && deleted && !open.deleted) {
+            this.revisions.unkept++; // deleted text in a live field's result: the field shows what is left
+            break;
+          }
           if (open !== null) {
             open.text += child.text;
             open.from ??= r;
@@ -1871,12 +1945,19 @@ export class DocxReader {
     // template letterhead's media checks: PNG or JPEG by name and by bytes, under the caps.
     if (this.inBand) {
       if (!["png", "jpg", "jpeg"].includes(ext) || !looksLike(ext, media)) return [];
-      if (media.length > MEDIA_LIMIT || this.bandMediaBytes + media.length > MEDIA_TOTAL_LIMIT) return [];
-      this.bandMediaBytes += media.length;
+      if (media.length > MEDIA_LIMIT) return [];
     }
     const mime = ext === "png" ? "image/png" : ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : "image/png";
+    let src = this.imageUrls.get(partName);
+    if (src === undefined) this.imageUrls.set(partName, (src = `data:${mime};base64,${base64Encode(media)}`));
+    if (this.inBand && !this.bandImages.has(src)) {
+      // Each distinct image once, however often it is shown, as validation counts them.
+      if (this.bandMediaBytes + media.length > MEDIA_TOTAL_LIMIT) return [];
+      this.bandMediaBytes += media.length;
+      this.bandImages.add(src);
+    }
 
-    const block: Any = { type: "image", src: `data:${mime};base64,${base64Encode(media)}` };
+    const block: Any = { type: "image", src };
 
     const extent = el(frame, "extent");
     const [cx, cy] = [this.extentOf(extent, "cx"), this.extentOf(extent, "cy")];
@@ -1898,20 +1979,29 @@ export class DocxReader {
   }
 
   /**
-   * A drawing holding a chart, back as a chart block; [] for any drawing that is
-   * not a chart this package can model -- skipped, the read carries on.
+   * A drawing holding a chart, back as a chart block; [] for any other drawing, and for a
+   * chart this package cannot model, which is counted. A part drawn again is not read again.
    */
   private parseChartDrawing(frame: XmlNode): Block[] {
     const graphicData = findFirst(frame, "graphicData");
-    if (!graphicData || at(graphicData, "uri") !== NS_C) return [];
+    const uri = at(graphicData, "uri");
+    if (!graphicData || (uri !== NS_C && uri !== NS_CHARTEX)) return [];
+    // A header, a footer or a text box holds no chart: the caller drops it, and counts it.
+    if (this.inBand || this.inTextBox) return [{ type: "chart", option: {} } as Block];
     const rid = at(el(graphicData, "chart"), "id");
     const rel = rid ? this.rels.get(rid) : undefined;
-    if (!rel) return [];
-    const target = rel.target.replace(/^\.\//, "");
+    const target = rel?.target.replace(/^\.\//, "") ?? "";
     const partName = target.startsWith("/") ? target.slice(1) : `word/${target}`;
-    const xml = this.partText(partName);
-    const read = xml !== null ? readChart(xml) : null;
-    if (read === null) return [];
+    const again = this.charts.has(partName);
+    if (!again) {
+      const xml = uri === NS_C && rel !== undefined ? this.partText(partName) : null;
+      this.charts.set(partName, xml !== null ? readChart(xml) : null);
+    }
+    const read = this.charts.get(partName)!;
+    if (read === null) {
+      this.note("/blocks", "chart");
+      return [];
+    }
 
     const block: Any = { type: "chart", option: read.option };
 
@@ -1927,6 +2017,15 @@ export class DocxReader {
     if (read.numberFormat !== null) block.numberFormat = read.numberFormat;
     const descr = at(el(frame, "docPr"), "descr");
     if (descr) block.alt = descr;
+    if (again) {
+      const { option, ...around } = block;
+      const own = this.repeats.again(option, jsonBytes({ ...around, option: 0 }) - 1);
+      if (own === null) {
+        this.note("/blocks", "chart"); // more than the model may repeat
+        return [];
+      }
+      block.option = own;
+    }
 
     return [block as Block];
   }
@@ -2005,7 +2104,7 @@ function bandField(node: XmlNode, state: ParagraphState): string {
  * result; `token` null for anything else that ends, whose cached result stays text. A field
  * inside another's instruction (an IF's PAGE) is the instruction's. Mirrors PHP `bodyField()`.
  */
-function bodyField(node: XmlNode, state: ParagraphState): Pick<OpenField, "token" | "text" | "from"> | null {
+function bodyField(node: XmlNode, state: ParagraphState, deleted: boolean): Pick<OpenField, "token" | "text" | "from"> | null {
   const { fields } = state;
   const top = fields[fields.length - 1];
   if (node.name === "instrText") {
@@ -2016,7 +2115,7 @@ function bodyField(node: XmlNode, state: ParagraphState): Pick<OpenField, "token
   if (type === "begin") {
     // The stack is walked for every piece of text, so a hostile file's depth is bounded.
     if (fields.length >= MAX_FIELD_DEPTH) state.fieldOverflow++;
-    else fields.push({ instr: "", separated: false, token: null, text: "", from: null });
+    else fields.push({ instr: "", separated: false, token: null, text: "", from: null, deleted });
     return null;
   }
   if (state.fieldOverflow > 0) {
@@ -2591,11 +2690,6 @@ function findFirst(node: XmlNode | undefined, name: string): XmlNode | undefined
     if (nested) return nested;
   }
   return undefined;
-}
-
-/** How many revisions a paragraph's own holds. */
-function revisionCount(p: Paragraph): number {
-  return Object.keys(p.revision ?? {}).length;
 }
 
 /** Merge adjacent runs whose properties are identical (writer normalization). */

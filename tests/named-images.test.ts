@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { Agent, ImageRefused, SchemaException, unzipSync } from "../src";
 import { blockSchema } from "./support/json-schema";
+import { perDrawing } from "./support/stored-once";
 
 /**
  * Named images (CC-fancy-0039): the HOST registers images with the writer --
@@ -52,9 +53,9 @@ describe("named images", () => {
     expect(sha256(readFileSync(FIXTURE_PATH, "utf8").replace(/\r\n/g, "\n"))).toBe(FIXTURE_SHA256);
   });
 
-  it.each(CASES)("writes every part of %s exactly as the PHP engine does (the shared hashes)", (name) => {
+  it.each(CASES)("writes every part of %s exactly as the PHP engine does (the shared hashes), a repeated picture stored once", (name) => {
     const c = fixture.cases[name];
-    const parts = unzipSync(Agent.toBytes(c.doc, options()));
+    const parts = perDrawing(unzipSync(Agent.toBytes(c.doc, options())));
     expect(Object.keys(parts).sort()).toEqual(c.partNames);
     for (const [part, hash] of Object.entries(c.parts as Record<string, string>)) {
       expect(sha256(parts[part]!), `${name}: ${part}`).toBe(hash);

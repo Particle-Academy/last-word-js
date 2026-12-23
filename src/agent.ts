@@ -18,6 +18,7 @@ import { isList, valuesOf } from "./ops/php";
 import type { DocOp } from "./ops/types";
 import { DocReader } from "./reader/doc-reader";
 import { DocxReader } from "./reader/docx-reader";
+import { Repeats } from "./reader/repeats";
 import { Format, detectFormat } from "./reader/format";
 import { OdtReader } from "./reader/odt-reader";
 import { RtfReader } from "./reader/rtf-reader";
@@ -29,7 +30,7 @@ import { Shapes } from "./schema/shapes";
 import { columnCount } from "./schema/columns";
 import { asText, isPlainObject } from "./util";
 import type { Doc, RepairResult, ValidationError, WriteResult } from "./schema/types";
-import { nestingError } from "./schema/nesting";
+import { readWithinNesting } from "./schema/nesting";
 import { Validator } from "./schema/validator";
 import { DocxWriter } from "./writer/docx-writer";
 import { allRuns, foldCase, mapRuns } from "./schema/run-walk";
@@ -153,37 +154,37 @@ function withoutDanglingLinks(doc: Doc): Doc {
 }
 
 /**
- * Read options, both about a .docx's tracked changes and both off by default: the read accepts
- * every one, and says so in `trackedChanges`.
+ * Read options, all about a .docx. Without the first two the read accepts every tracked
+ * change, and says so in `trackedChanges`.
  *
  * - `refuseTrackedChanges`: throw `TrackedChangesRefused` when the file holds any.
  * - `preserveTrackedChanges`: keep them in the model, as `revision` on runs, paragraphs and
  *   list items, so writing the document back keeps them in the file.
+ * - `maxRepeatedBytes`: how much of the result may be repeats of what the file holds once (a
+ *   header many sections show, a footnote marked twice, a chart drawn twice), in bytes of
+ *   compact JSON with image data left out. 20,000,000 by default. The first use of each is
+ *   free; a repeat past the budget is left out and counted in `unrepresented`.
  */
 export interface ReadOptions {
   refuseTrackedChanges?: boolean;
   preserveTrackedChanges?: boolean;
+  maxRepeatedBytes?: number;
 }
 
 /** The options checked: a string or number where a boolean goes must not quietly read as one or the other. */
 function readOptions(options: ReadOptions = {}): ReadOptions {
-  const { refuseTrackedChanges = false, preserveTrackedChanges = false } = options;
+  const { refuseTrackedChanges = false, preserveTrackedChanges = false, maxRepeatedBytes = Repeats.DEFAULT_MAX_BYTES } = options;
   if (typeof refuseTrackedChanges !== "boolean") throw new TypeError("The read option refuseTrackedChanges must be a boolean.");
   if (typeof preserveTrackedChanges !== "boolean") throw new TypeError("The read option preserveTrackedChanges must be a boolean.");
   if (refuseTrackedChanges && preserveTrackedChanges) {
     throw new TypeError("The read options refuseTrackedChanges and preserveTrackedChanges cannot both be true: one refuses revisions, the other keeps them.");
   }
-  return { refuseTrackedChanges, preserveTrackedChanges };
+  if (!Number.isInteger(maxRepeatedBytes) || maxRepeatedBytes <= 0) throw new TypeError("The read option maxRepeatedBytes must be a whole number above 0.");
+  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes };
 }
 
-/** The document a supported file holds, read by the reader its content calls for; refused when it nests too deeply to be written. */
+/** The document a supported file holds, read by the reader its content calls for. */
 function readAny(bytes: Uint8Array, options: ReadOptions): Doc {
-  const doc = readFormat(bytes, options);
-  if (nestingError(doc, true) !== null) throw new Error("The document nests its content too deeply to read.");
-  return doc;
-}
-
-function readFormat(bytes: Uint8Array, options: ReadOptions): Doc {
   const format = detectFormat(bytes);
   switch (format) {
     case Format.DOCX:
@@ -237,8 +238,6 @@ export const Agent = {
     if (errors.length === 0) {
       return { ok: true, schema: doc, errors: [] };
     }
-    // No repair can say which blocks to give up, and repair walks the document.
-    if (errors.some((e) => e.code === "nesting_too_deep")) return { ok: false, schema: doc, errors };
     const repairer = new Repairer();
     const repaired = repairer.repair(doc) as Doc;
     const remaining = validator.validate(repaired);
@@ -332,7 +331,7 @@ export const Agent = {
    * writing it back erases them. See `ReadOptions` to refuse such a file, or to keep them.
    */
   read(input: Uint8Array | ArrayBuffer, options?: ReadOptions): Doc {
-    return withoutDanglingLinks(readAny(toU8(input), readOptions(options)));
+    return withoutDanglingLinks(readWithinNesting(readAny(toU8(input), readOptions(options))));
   },
 
   /**

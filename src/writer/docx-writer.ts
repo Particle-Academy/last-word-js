@@ -12,7 +12,7 @@ import { Revisions } from "../schema/revisions";
 import { innerTwips, shapeDrawing } from "./shape-xml";
 import { DocxTemplate } from "./docx-template";
 import { TEMPLATE_MEDIA, type TemplatePage, type TemplatePart, type TemplateSection } from "./template-section";
-import { parseDataUrl, sniffImageSize } from "../helpers/image-size";
+import { base64Encode, parseDataUrl, sniffImageSize } from "../helpers/image-size";
 import type { Block, Doc, FieldToken, ListItem, Run } from "../schema/types";
 import { Schema, type Stretch } from "../schema/schema";
 import { allRuns, foldCase } from "../schema/run-walk";
@@ -495,7 +495,10 @@ export function splitColumns(total: number, count: number, weights?: number[] | 
 export class DocxWriter {
   private rels: Rel[] = [];
   private hyperlinkIds = new Map<string, string>();
+  /** Each distinct picture once, however many drawings show it; how many pictures were drawn; and each one's file, by its `src` and by its bytes. */
   private media: MediaFile[] = [];
+  private pictures = 0;
+  private mediaOf = new Map<string, MediaFile>();
   private drawingId = 0;
   private drawingIdOffset = 0;
   /** Chart parts queued for the archive, in chart order (chart N is index N-1). */
@@ -950,6 +953,8 @@ export class DocxWriter {
     }
     this.hyperlinkIds = new Map();
     this.media = [];
+    this.pictures = 0;
+    this.mediaOf = new Map();
     // Drawing ids are unique across the package, the template's letterhead parts
     // included, so ours start above the largest it uses.
     this.drawingId = 0;
@@ -1719,18 +1724,16 @@ export class DocxWriter {
   // ── Images ────────────────────────────────────────────────────────────────
 
   private renderImage(block: Any): string {
-    const decoded = parseDataUrl(String(block.src ?? ""));
-    if (!decoded) {
+    const file = this.mediaFile(String(block.src ?? ""));
+    if (!file) {
       throw new Error("last-word: image `src` must be a base64 data URL (data:image/png;base64,… or data:image/jpeg;base64,…)");
     }
 
-    const ext = extForMime(decoded.mime);
-    const name = `image${this.media.length + 1}.${ext}`;
-    this.media.push({ name, bytes: decoded.bytes, ext });
+    this.pictures++;
     const rid = this.nextRelId();
-    this.rels.push({ id: rid, type: REL_IMAGE, target: `media/${name}`, external: false });
+    this.rels.push({ id: rid, type: REL_IMAGE, target: `media/${file.name}`, external: false });
 
-    const { width, height } = resolveImageSize(block, decoded.bytes);
+    const { width, height } = resolveImageSize(block, file.bytes);
     const cx = Math.max(1, whole(width * EMU_PER_PX));
     const cy = Math.max(1, whole(height * EMU_PER_PX));
 
@@ -1754,6 +1757,25 @@ export class DocxWriter {
       `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
       `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`
     );
+  }
+
+  /** The media file a picture's `src` is stored as, numbered by the first drawing that shows it; null for a `src` that is no data URL. */
+  private mediaFile(src: string): MediaFile | null {
+    const known = this.mediaOf.get(src);
+    if (known !== undefined) return known;
+    const decoded = parseDataUrl(src);
+    if (!decoded) return null;
+    const ext = extForMime(decoded.mime);
+    // The same bytes under another spelling of their data URL are the same picture.
+    const key = `${ext}|${base64Encode(decoded.bytes)}`;
+    let file = this.mediaOf.get(key);
+    if (file === undefined) {
+      file = { name: `image${this.pictures + 1}.${ext}`, bytes: decoded.bytes, ext };
+      this.media.push(file);
+      this.mediaOf.set(key, file);
+    }
+    this.mediaOf.set(src, file);
+    return file;
   }
 
   // ── Charts ────────────────────────────────────────────────────────────────

@@ -1,4 +1,5 @@
 import { isPlainObject } from "../util";
+import { xmlChars } from "../helpers/xml";
 import { plural } from "./anchor";
 import { allRuns, mapRuns, type RunWhere } from "./run-walk";
 import type { ValidationError } from "./types";
@@ -95,7 +96,7 @@ export const Comments = {
 
   /** Text cleaned for the model: what XML cannot carry removed, line ends as "\n". */
   cleanText(text: string): string {
-    return [...text.split("\r\n").join("\n").split("\r").join("\n")].filter((c) => !isIn(TEXT_REFUSED, c) && !isIn(LONE_SURROGATE, c)).join("");
+    return [...xmlChars(text.split("\r\n").join("\n").split("\r").join("\n"))].filter((c) => !isIn(LONE_SURROGATE, c)).join("");
   },
 
   /** The document's comments, by id, for the ones well-formed enough to anchor to. First wins on a duplicate. */

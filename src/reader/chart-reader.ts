@@ -15,6 +15,8 @@ import { DEFAULT_PALETTE, chartParseNum } from "../helpers/chart";
 type Any = any;
 
 export const NS_C = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+/** The chart types Word added in 2016 (waterfall, funnel, ...), none of which the model has. */
+export const NS_CHARTEX = "http://schemas.microsoft.com/office/drawing/2014/chartex";
 
 const KINDS: Record<string, "bar" | "line" | "pie"> = { barChart: "bar", lineChart: "line", pieChart: "pie" };
 

@@ -8,6 +8,7 @@ import { plural } from "./anchor";
 import { Comments } from "./comments";
 import { Revisions } from "./revisions";
 import { Shapes } from "./shapes";
+import { fitNesting } from "./nesting";
 import { chartLabel } from "../helpers/chart";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -110,7 +111,8 @@ export class Repairer {
     this.context = "body";
     this.shapes = 0;
     this.boxSpill = [];
-    const doc: Any = isPlainObject(docInput) ? clone(docInput) : {};
+    // First: every other repair walks the document, which may be of any depth until now.
+    const doc: Any = isPlainObject(docInput) ? clone(this.withinNesting(docInput)) : {};
 
     if (doc.title !== undefined && typeof doc.title !== "string") {
       doc.title = asText(doc.title);
@@ -135,6 +137,13 @@ export class Repairer {
     this.repairColumnsFit(out);
 
     return this.repairBookmarks(out);
+  }
+
+  /** The document with every block nested too deep replaced by what it holds: the text stays, the quote, table or text box around it goes. */
+  private withinNesting(doc: Any): Any {
+    const { doc: out, paths } = fitNesting(doc);
+    for (const path of paths) this.notes.push({ path, message: "replaced blocks nested too deep to write with what they hold" });
+    return out;
   }
 
   /**

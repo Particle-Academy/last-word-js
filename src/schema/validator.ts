@@ -8,7 +8,8 @@ import { Comments } from "./comments";
 import { Revisions } from "./revisions";
 import { BORDER_STYLES, BOX_EDGES, HEX, TABLE_EDGES, checkBoolean, checkBorders, checkBoxSides, checkEnum, checkHex, checkNumber, err, isNum } from "./checks";
 import { Shapes } from "./shapes";
-import { nestingError } from "./nesting";
+import { nestingErrors } from "./nesting";
+import { base64Encode } from "../helpers/image-size";
 import { IMAGE_PREFIX, NamedImages } from "../writer/named-images";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -200,8 +201,11 @@ export class Validator {
   /** A top-level block's index => how many columns its stretch has: where a columnBreak can go. */
   private columnsAt = new Map<number, number>();
 
-  /** Band image bytes so far, across the document's page and every break's: the limit is the document's. */
+  /** Bytes of the distinct band images so far, across the document's page and every break's: the limit is the document's. */
   private bandMedia = 0;
+  private bandImages = new Set<string>();
+  /** What is wrong with each band image, by `src`, judged once: null for nothing. */
+  private bandImageErrors = new Map<string, string | null>();
 
   /**
    * `imageNames`: the images the host registered (CC-fancy-0039). An image `src` of
@@ -213,6 +217,8 @@ export class Validator {
   validate(doc: Any): ValidationError[] {
     this.context = "body";
     this.bandMedia = 0;
+    this.bandImages = new Set();
+    this.bandImageErrors = new Map();
     this.columnsAt = new Map();
     const errors: ValidationError[] = [];
     if (!isPlainObject(doc)) {
@@ -220,8 +226,8 @@ export class Validator {
     }
 
     // Before anything walks it: every other rule may then recurse.
-    const deep = nestingError(doc, false);
-    if (deep !== null) return [deep];
+    const deep = nestingErrors(doc);
+    if (deep.length > 0) return deep;
 
     this.views = new Map(Schema.stretches(doc).flatMap((s) => (s.break === null ? [] : [[s.break, s.doc.page as Any] as const])));
 
@@ -290,8 +296,7 @@ export class Validator {
       append(errors, Revisions.validate(doc));
     }
 
-    const nested = errors.length === 0 ? nestingError(doc, true) : null;
-    return nested !== null ? [nested] : errors;
+    return errors;
   }
 
   /**
@@ -563,6 +568,34 @@ export class Validator {
     return errors;
   }
 
+  /** What is wrong with a header or footer image, or null. The total counts each distinct image once, however often it is shown. */
+  private bandImageError(src: string): string | null {
+    const known = this.bandImageErrors.get(src);
+    if (known !== undefined) return known;
+    const m = /^data:image\/(png|jpe?g);base64,([\s\S]*)$/.exec(src);
+    let error: string | null = null;
+    if (m !== null) {
+      const payload = m[2]!.replace(/\s+/g, "");
+      const valid = payload.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(payload);
+      const bytes = valid ? decodeBase64(payload) : null;
+      const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+      const jpeg = [0xff, 0xd8, 0xff];
+      const sig = m[1] === "png" ? png : jpeg;
+      if (bytes === null || bytes.length < sig.length || !sig.every((v, k) => bytes[k] === v)) {
+        error = "A header or footer image must be PNG or JPEG bytes matching its data URL type.";
+      } else if (bytes.length > BAND_MEDIA_LIMIT) {
+        error = `A header or footer image is over ${BAND_MEDIA_LIMIT} bytes.`;
+      } else {
+        const image = base64Encode(bytes); // the bytes, whatever spelling the data URL has
+        if (!this.bandImages.has(image)) this.bandMedia += bytes.length;
+        this.bandImages.add(image);
+        if (this.bandMedia > BAND_MEDIA_TOTAL_LIMIT) error = `Header and footer images together are over ${BAND_MEDIA_TOTAL_LIMIT} bytes.`;
+      }
+    }
+    this.bandImageErrors.set(src, error);
+    return error;
+  }
+
   private validateBandContent(blocks: Any[], path: string, errors: ValidationError[], depth = 0): void {
     if (depth > MAX_WALK_DEPTH) return;
     blocks.forEach((block: Any, i: number) => {
@@ -573,22 +606,8 @@ export class Validator {
         errors.push(err(`${at}/type`, `A header or footer cannot hold a ${b.type} block.`));
         return;
       }
-      const m = b.type === "image" && typeof b.src === "string" ? /^data:image\/(png|jpe?g);base64,([\s\S]*)$/.exec(b.src) : null;
-      if (m !== null) {
-        const payload = m[2]!.replace(/\s+/g, "");
-        const valid = payload.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(payload);
-        const bytes = valid ? decodeBase64(payload) : null;
-        const png = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-        const jpeg = [0xff, 0xd8, 0xff];
-        const sig = m[1] === "png" ? png : jpeg;
-        if (bytes === null || bytes.length < sig.length || !sig.every((v, k) => bytes[k] === v)) {
-          errors.push(err(`${at}/src`, "A header or footer image must be PNG or JPEG bytes matching its data URL type."));
-        } else if (bytes.length > BAND_MEDIA_LIMIT) {
-          errors.push(err(`${at}/src`, `A header or footer image is over ${BAND_MEDIA_LIMIT} bytes.`));
-        } else if ((this.bandMedia += bytes.length) > BAND_MEDIA_TOTAL_LIMIT) {
-          errors.push(err(`${at}/src`, `Header and footer images together are over ${BAND_MEDIA_TOTAL_LIMIT} bytes.`));
-        }
-      }
+      const problem = b.type === "image" && typeof b.src === "string" ? this.bandImageError(b.src) : null;
+      if (problem !== null) errors.push(err(`${at}/src`, problem));
       if (b.type === "quote" && Array.isArray(b.blocks)) this.validateBandContent(b.blocks, `${at}/blocks`, errors, depth + 1);
       if (b.type === "table" && Array.isArray(b.rows)) {
         b.rows.forEach((row: Any, r: number) => {

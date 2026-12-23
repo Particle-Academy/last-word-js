@@ -38,6 +38,7 @@ commands.
 - **Read:** `read(bytes)` / `fromBytes(bytes)` takes `.docx`, `.doc`, `.odt` and
   `.rtf`, decided from the bytes. A .docx with tracked changes reads as accepted;
   `preserveTrackedChanges` keeps them and `refuseTrackedChanges` throws.
+  `maxRepeatedBytes` (20,000,000) bounds what a .docx may repeat; see *Traps*.
 - **Editor bridge:** `toMarkdown(doc)` / `fromMarkdown(md)` (GFM).
 - **For an LLM:** `jsonSchema()` for tool-use (PHP's schema; definitions under `$defs`), `guide()` for the agent guide
   below, `describe(doc)` for a plain-text summary.
@@ -484,14 +485,19 @@ const doc = {
 - **Images are data URLs (PNG/JPEG).** Without `widthPx` / `heightPx` the size
   is sniffed and capped at 6.5in wide.
 - **There is no `layout()`** (page count); that is PHP only for now.
-- **Blocks nest to a limit.** A part may nest 257 levels of elements, and a quote
-  takes 2, a table 3 and a text box 11. A document past it is invalid
-  (`code: "nesting_too_deep"`), `validateAndRepair()` returns it unchanged, and
-  `read()` throws on a file past it.
-- **A header, footer or footnote a file repeats is copied at each use**, so you can
-  change one alone. Copies past 2,000,000 values or 32 Mi characters, and header
-  and footer images past 32 MiB over every use, are left out and counted in
-  `unrepresented` (`layout-not-preserved`).
+- **Blocks nest to a limit.** A quote counts 2, a table 3 and a text box 9, and
+  the blocks around any one block may add up to 240; a header, a footer and a
+  footnote start again. Past it a document is invalid
+  (`code: "nesting_too_deep"`). `validateAndRepair()` puts what the block past
+  the limit holds in its place, and so does `read()`, which counts it in
+  `unrepresented` (`nested-block`). It is a ceiling of the format, not an option.
+- **A header, footer, footnote or chart a file repeats is copied at each use**, so
+  you can change one alone. The first use is free and the repeats share one
+  budget, `maxRepeatedBytes` (bytes of compact JSON without image data). Past it
+  a repeat is left out and counted in `unrepresented` (`layout-not-preserved`,
+  or `chart`).
+- **Header and footer images may add up to 32 MiB**, each distinct image counted
+  once. A picture shown many times is stored in the file once.
 - **Archive limits:** oversize, unsafe or unsupported archives throw the
   exported `ArchiveRefused` with a constant `reason`.
 

@@ -1,69 +1,54 @@
 import { isPlainObject } from "../util";
-import { MEDIA_TOTAL_LIMIT } from "../writer/template-section";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
 /**
  * Content a file holds once and refers to many times -- a header many sections show, a
- * footnote marked twice -- as the model needs it: a copy at each place, so changing one never
- * changes another. The copies share their strings, and there is a most they may add up to,
- * so a small file cannot become a model of any size. The first use of each is free of that
- * limit: it is what the file holds.
+ * footnote marked twice, a chart drawn twice -- as the model needs it: a copy at each place,
+ * so changing one never changes another. The first use of each is free: it is what the file
+ * holds. Every other is charged its size as compact JSON against one budget, so a small file
+ * cannot become a model of any size.
  */
 export class Repeats {
-  /** Objects, arrays and values the copies may hold in all, and characters of text. */
-  static readonly MAX_VALUES = 2000000;
-  static readonly MAX_CHARS = 33554432;
+  /** The budget unless the caller sets one: bytes of JSON, UTF-8, the bytes of images left out. */
+  static readonly DEFAULT_MAX_BYTES = 20000000;
 
-  private values = 0;
-  private chars = 0;
-  /** Image bytes of headers and footers, over every use: validation counts each, the first too. */
-  private media = 0;
-  private known = new Map<object, { size: Size; used: boolean }>();
+  private spent = 0;
+  private sizes = new WeakMap<object, number>();
+  private used = new WeakSet<object>();
 
-  /** The content for one more place, or null when it would be past the limit. */
-  take<T extends object>(content: T, band: boolean): T | null {
-    let entry = this.known.get(content);
-    if (entry === undefined) this.known.set(content, (entry = { size: sizeOf(content), used: false }));
-    const { size, used } = entry;
-    if (band && this.media + size.media > MEDIA_TOTAL_LIMIT) return null;
-    if (used && (this.values + size.values > Repeats.MAX_VALUES || this.chars + size.chars > Repeats.MAX_CHARS)) return null;
-    if (band) this.media += size.media;
-    entry.used = true;
-    if (!used) return content;
-    this.values += size.values;
-    this.chars += size.chars;
+  constructor(private readonly most: number = Repeats.DEFAULT_MAX_BYTES) {}
+
+  /** The content for one more place: itself the first time, then a copy, or null when that would be past the budget. */
+  take<T extends object>(content: T): T | null {
+    if (this.used.has(content)) return this.again(content);
+    this.used.add(content);
+    return content;
+  }
+
+  /** A copy, charged even if it is the first: null when it would be past the budget. `more` is what goes around it. */
+  again<T extends object>(content: T, more = 0): T | null {
+    let size = this.sizes.get(content);
+    if (size === undefined) this.sizes.set(content, (size = jsonBytes(content)));
+    if (this.spent + size + more > this.most) return null;
+    this.spent += size + more;
     return copyOf(content);
   }
 }
 
-interface Size {
-  values: number;
-  chars: number;
-  media: number;
-}
-
-function sizeOf(content: object): Size {
-  const size = { values: 0, chars: 0, media: 0 };
-  const stack: unknown[] = [content];
-  while (stack.length > 0) {
-    const value = stack.pop();
-    size.values++;
-    if (typeof value === "string") size.chars += value.length;
-    else if (Array.isArray(value)) for (const one of value) stack.push(one);
-    else if (isPlainObject(value)) {
-      if ((value as Any).type === "image") size.media += bytesOf((value as Any).src);
-      for (const one of Object.values(value)) stack.push(one);
-    }
+/** The UTF-8 length of a value as compact JSON, without the bytes of any image in it: repeats share those. */
+export function jsonBytes(value: unknown): number {
+  const json = JSON.stringify(value, function (this: Any, key, one) {
+    return key === "src" && this.type === "image" ? "" : one;
+  });
+  let bytes = 0;
+  for (let i = 0; i < json.length; i++) {
+    const code = json.charCodeAt(i);
+    // A character past U+FFFF is a surrogate pair here, two code units, and four bytes.
+    bytes += code < 0x80 ? 1 : code < 0x800 || (code >= 0xd800 && code <= 0xdfff) ? 2 : 3;
   }
-  return size;
-}
-
-/** The bytes a base64 data URL holds. */
-function bytesOf(src: string): number {
-  const length = src.length - src.indexOf(",") - 1;
-  return (length / 4) * 3 - (src.endsWith("==") ? 2 : src.endsWith("=") ? 1 : 0);
+  return bytes;
 }
 
 function copyOf<T>(value: T): T {

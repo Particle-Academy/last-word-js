@@ -93,14 +93,14 @@ describe("headers that repeat", () => {
     for (const i of [0, 2, 3]) expect(all[i]).toEqual({ blocks: [para("Letter"), para("head")] });
   });
 
-  it("carry a logo in as many sections as validation allows, and count the rest", { timeout: 60000 }, () => {
+  it("carry a logo in every section, its bytes counted once", { timeout: 60000 }, () => {
     const big = new Uint8Array(9000000);
     big.set(PNG);
     const doc = Agent.read(
       file(6, p(picture()) + words("head"), { "word/i.png": big, "word/_rels/h.xml.rels": '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="img" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="i.png"/></Relationships>' }),
     ) as Any;
-    expect(heads(doc).filter((head) => head !== undefined)).toHaveLength(3);
-    expect(doc.unrepresented).toEqual([3, 4, 5].map((i) => ({ where: `/blocks/${2 * i - 1}/page/firstHeader`, kind: "layout-not-preserved", count: 1 })));
+    expect(heads(doc).filter((head) => head !== undefined)).toHaveLength(6);
+    expect(doc.unrepresented).toBeUndefined();
     expect(Agent.validate(doc)).toEqual([]);
   });
 
@@ -339,24 +339,16 @@ describe("a document nested past what a part may be", () => {
     for (const levels of [253, 260, 20000]) expect(() => Agent.read(nested(levels)), `${levels}`).toThrow("Could not parse word/document.xml.");
   });
 
-  it("is refused as a model too, exactly where it could not be read back", () => {
+  it("is refused as a model past 240 levels of quotes, tables and text boxes, all of which read back", () => {
     const linked = [{ type: "paragraph", runs: [{ text: "deep", bold: true, link: "https://example.com/" }] }];
     const table = [{ type: "table", rows: [{ cells: [{ blocks: [para("deep")] }] }] }];
     for (const inner of [[para("deep")], linked, table, [{ ...IMAGE }]]) {
-      let most = 0;
-      for (let depth = 110; depth < 135; depth++) {
-        const doc = quotes(depth, inner);
-        if (codes(doc).length === 0) {
-          most = depth;
-          expect(JSON.stringify(Agent.read(Agent.toBytes(doc)))).toContain(inner[0]!.type === "image" ? "base64" : "deep");
-        } else {
-          expect(codes(doc)).toEqual(["nesting_too_deep"]);
-          expect(() => Agent.toBytes(doc)).toThrow();
-        }
+      const most = inner === table ? 118 : 120;
+      expect(Agent.read(Agent.toBytes(quotes(most, inner)))).toEqual(quotes(most, inner));
+      for (const depth of [most + 1, 134]) {
+        expect(codes(quotes(depth, inner))).toEqual(["nesting_too_deep"]);
+        expect(() => Agent.toBytes(quotes(depth, inner))).toThrow();
       }
-      expect(most).toBeGreaterThan(115);
-      expect(codes(quotes(most + 1, inner))).toEqual(["nesting_too_deep"]);
-      expect(codes(quotes(134, inner))).toEqual(["nesting_too_deep"]);
     }
   });
 
@@ -371,17 +363,25 @@ describe("a document nested past what a part may be", () => {
     ]) {
       const [error, ...more] = Agent.validate(deep);
       expect([error!.code, more.length]).toEqual(["nesting_too_deep", 0]);
-      expect(Agent.validateAndRepair(deep)).toMatchObject({ ok: false, errors: [{ code: "nesting_too_deep" }] });
+      const { ok, schema, errors } = Agent.validateAndRepair(deep);
+      expect([ok, errors.length]).toEqual([true, 1]);
+      expect(Agent.validate(schema)).toEqual([]);
+      const text = (value: Any): string => JSON.stringify(value).replace(/[^ix]|deep/g, "");
+      expect(text(schema).length).toBeGreaterThan(0);
     }
     expect(codes({ blocks: [{ type: "list", items: items(200) }] })).toEqual([]);
   });
 
-  it("is refused when only the writer's own wrappers take it past", () => {
-    // A VML text box is five levels in a file, and eleven as this package writes one.
+  it("is read flat past the limit, and counted", () => {
+    // A VML text box is five levels in a file, and more as this package writes one.
     const box = `<w:pict><v:rect style="width:90pt;height:40pt"><v:textbox><w:txbxContent>${words("deep")}</w:txbxContent></v:textbox></v:rect></w:pict>`;
     const cells = (n: number): string => `${"<w:tbl><w:tr><w:tc>".repeat(n)}${p(run(box))}${"</w:tc></w:tr></w:tbl>".repeat(n)}`;
-    sound(docx(cells(81)));
-    expect(() => Agent.read(docx(cells(82)))).toThrow("Could not parse word/document.xml.");
+    const depth = (doc: Any): number => JSON.stringify(doc).split('"table"').length - 1;
+    const nested = (doc: Any): number => doc.unrepresented.find((n: Any) => n.kind === "nested-block")?.count ?? 0;
+    const [fits, over] = [sound(docx(cells(77))), sound(docx(cells(82)))];
+    expect([depth(fits), JSON.stringify(fits).includes('"shape"'), nested(fits)]).toEqual([77, true, 0]);
+    expect([depth(over), JSON.stringify(over).includes('"shape"'), nested(over)]).toEqual([80, false, 1]);
+    expect(JSON.stringify(over)).toContain("deep");
   });
 });
 

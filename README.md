@@ -203,7 +203,7 @@ byte for byte.
 - `toBytes(doc)` → `Uint8Array` (universal, deterministic output)
 - `toBytes(doc, { template })` → render onto a house template's styles + theme
 - `write(doc, path)` → `{path, bytes, blocks}` (Node only)
-- `read(bytes, { refuseTrackedChanges?, preserveTrackedChanges? })` / `fromBytes(...)` → `Doc` (universal; reads `.docx`,
+- `read(bytes, { refuseTrackedChanges?, preserveTrackedChanges?, maxRepeatedBytes? })` / `fromBytes(...)` → `Doc` (universal; reads `.docx`,
   legacy `.doc`, `.odt` and `.rtf`, decided from the bytes; tolerates
   Word-authored files — outlineLvl headings, named highlights, footnotes (any
   ids; Word's own separators skipped), unknown constructs degrade to
