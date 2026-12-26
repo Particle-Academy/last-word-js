@@ -126,6 +126,9 @@ jobs:
       - name: Typecheck
         run: npm run lint
 
+      - name: Build
+        run: npm run build
+
       - name: Test
         run: npm test
         env:
@@ -134,6 +137,3 @@ jobs:
           # inside the .agi envelope — so outside it the suite would find no
           # classes at all.
           LAST_WORD_PHP_SRC: ${{ github.workspace }}/.php-last-word/src
-
-      - name: Build
-        run: npm run build

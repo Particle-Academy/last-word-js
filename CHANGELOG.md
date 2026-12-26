@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Tests: the fancy-conformance pin moved from 0.64.0 to 0.70.0 (dev-only). No runtime change; nothing to do.
 
+### Fixed
+
+- CI builds before testing so the built CLI end-to-end check runs on fresh
+  checkouts. No consumer action is needed.
+
 ## [0.19.0] - 2026-12-23
 
 ### Added
