@@ -380,7 +380,9 @@ export const Agent = {
   describe(doc: Any): string {
     const title = asText(doc?.title ?? "Untitled");
     const blocks: Any[] = Array.isArray(doc?.blocks) ? doc.blocks : [];
-
+    // Count blocks and words on the same accepted view; pending changes keep
+    // their own line below.
+    const shown = Revisions.present(doc) ? Revisions.accepted(blocks) : blocks;
 
     const lines = [`Doc: ${title}`];
     // A document whose page setup changes partway, as fine-print's describe() says it.
@@ -390,14 +392,14 @@ export const Agent = {
       lines.push(`Stretches: ${stretches.length} (${shapes.join(", ")})`);
     }
     const columns = stretches.map((s) => columnCount((s.doc.page as Any)?.columns));
-    const columnBreaks = blocks.filter((b) => b?.type === "columnBreak").length;
+    const columnBreaks = shown.filter((b) => b?.type === "columnBreak").length;
     const continuous = blocks.filter((b) => b?.type === "pageBreak" && b.page?.start === "continuous").length;
     if (columns.some((n) => n > 1) || columnBreaks > 0 || continuous > 0) {
       lines.push(`Columns: ${columns.join(", ")} (by stretch); column breaks: ${columnBreaks}; continuous breaks: ${continuous}`);
     }
-    lines.push(`Blocks: ${blocks.length}`);
-    if (blocks.length > 0) lines.push(`Kinds: ${kindCounts(blocks)}`);
-    lines.push(`Words: ${countWords({ ...doc, blocks: Revisions.accepted(blocks) })}`);
+    lines.push(`Blocks: ${shown.length}`);
+    if (shown.length > 0) lines.push(`Kinds: ${kindCounts(shown)}`);
+    lines.push(`Words: ${countWords({ ...doc, blocks: shown })}`);
 
     // Not blocks, and what an agent editing the document must not break.
     const runs = allRuns({ ...doc, blocks });

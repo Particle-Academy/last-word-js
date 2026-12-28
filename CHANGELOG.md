@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `describe()` counts blocks and block types on the accepted text, matching its
+  word count; pending changes keep their separate line. Accepting deleted or
+  moved-away text retains its bookmark as an empty point in both the default
+  reader and `Revisions.accepted()`, so internal links still have a destination.
+  Hidden and non-body bookmarks remain excluded. No consumer action is needed.
 - CI builds before testing so the built CLI end-to-end check runs on fresh
   checkouts. No consumer action is needed.
 

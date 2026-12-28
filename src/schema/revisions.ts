@@ -263,11 +263,11 @@ export const Revisions = {
     return kept(acceptList(blocks, 0));
   },
 
-  /** Runs with every tracked change accepted: deleted and moved-away runs gone, `revision` off the rest. */
+  /** Runs accepted: deleted/moved-away text gone, its bookmark kept as a point, `revision` off the rest. */
   acceptRuns<T>(runs: T[]): T[] {
     return (runs as Any[]).flatMap((run) => {
       if (!isPlainObject(run) || !has(run, "revision")) return [run];
-      if (isGone(run)) return [];
+      if (isGone(run)) return typeof run.bookmark === "string" ? [{ text: "", bookmark: run.bookmark }] : [];
       const { revision: _revision, ...rest } = run;
       return [rest];
     });

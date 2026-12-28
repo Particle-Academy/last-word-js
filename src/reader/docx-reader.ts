@@ -1613,6 +1613,7 @@ export class DocxReader {
           if (this.preserving) append(runs, this.revisions.within(child, () => this.parseInline(child, link, state)));
           // Accepted: a deletion's text is dropped, a move's source too (its text is at its destination).
           else if (child.name === "ins" || child.name === "moveTo") append(runs, this.parseInline(child, link, state));
+          else append(runs, this.bookmarksIn(child)); // the removed text's bookmark stays as a point
           break;
         case "moveFromRangeStart":
         case "moveFromRangeEnd":
@@ -1635,6 +1636,19 @@ export class DocxReader {
       }
     }
     return runs;
+  }
+
+  /** Bookmark markers inside removed text, in document order; never descend into a run's drawing/text box. */
+  private bookmarksIn(container: XmlNode): Piece[] {
+    const markers: Piece[] = [];
+    const pending = [...container.children].reverse();
+    while (pending.length > 0) {
+      const node = pending.pop()!;
+      if (node.name === "r") continue;
+      if (node.name === "bookmarkStart" || node.name === "bookmarkEnd") append(markers, this.bookmarkMark(node));
+      else for (let i = node.children.length - 1; i >= 0; i--) pending.push(node.children[i]!);
+    }
+    return markers;
   }
 
   /**
