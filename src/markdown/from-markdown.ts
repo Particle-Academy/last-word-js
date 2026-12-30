@@ -194,7 +194,8 @@ function splitTableRow(line: string): Any[] {
   for (let i = 0; i < s.length; i++) {
     const ch = s[i]!;
     if (ch === "\\" && i + 1 < s.length) {
-      buf += ch + s[i + 1]!;
+      // GFM: `\|` is a pipe wherever it stands in a cell, code and links included.
+      buf += s[i + 1] === "|" ? "|" : ch + s[i + 1]!;
       i++;
       continue;
     }

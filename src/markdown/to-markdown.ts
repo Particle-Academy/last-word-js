@@ -25,23 +25,24 @@ export function toMarkdown(doc: Doc): string {
   return chunks.join("\n\n") + (chunks.length > 0 ? "\n" : "");
 }
 
-function blockToMarkdown(block: Any): string | null {
+function blockToMarkdown(block: Any, inCell = false): string | null {
   switch (block?.type) {
     case "heading":
-      return "#".repeat(clamp(block.level)) + " " + inline(block.runs ?? []);
+      return "#".repeat(clamp(block.level)) + " " + inline(block.runs ?? [], inCell);
     case "paragraph":
-      return guardLineStart(inline(block.runs ?? []).replace(/\n/g, " "));
+      return guardLineStart(inline(block.runs ?? [], inCell));
     case "list":
-      return listToMarkdown(block.items ?? [], block.ordered === true, 0).join("\n");
+      return listToMarkdown(block.items ?? [], block.ordered === true, 0, inCell).join("\n");
     case "table":
       return tableToMarkdown(block);
     case "code": {
+      if (inCell) return codeSpan(oneLine(String(block.text ?? "")), true);
       const lang = typeof block.language === "string" ? block.language : "";
       return "```" + lang + "\n" + String(block.text ?? "") + "\n```";
     }
     case "quote": {
       const inner = (block.blocks ?? [])
-        .map((b: Any) => blockToMarkdown(b))
+        .map((b: Any) => blockToMarkdown(b, inCell))
         .filter((s: string | null): s is string => s !== null)
         .join("\n\n");
       return inner
@@ -51,13 +52,14 @@ function blockToMarkdown(block: Any): string | null {
     }
     case "image": {
       const alt = typeof block.alt === "string" ? block.alt : "";
-      return `![${alt.replace(/([[\]\\])/g, "\\$1")}](${String(block.src ?? "")})`;
+      const src = String(block.src ?? "");
+      return `![${alt.replace(/([[\]\\])/g, "\\$1")}](${inCell ? cellLink(src) : src})`;
     }
     case "chart":
       return chartToMarkdown(block);
     case "shape": {
       // A text box's words; the shape itself has no GFM equivalent.
-      const inner = (Array.isArray(block.blocks) ? block.blocks : []).map((b: Any) => blockToMarkdown(b)).filter(Boolean);
+      const inner = (Array.isArray(block.blocks) ? block.blocks : []).map((b: Any) => blockToMarkdown(b, inCell)).filter(Boolean);
       return inner.length === 0 ? null : inner.join("\n\n");
     }
     case "hr":
@@ -71,14 +73,14 @@ function blockToMarkdown(block: Any): string | null {
   }
 }
 
-function listToMarkdown(items: ListItem[], ordered: boolean, depth: number): string[] {
+function listToMarkdown(items: ListItem[], ordered: boolean, depth: number, inCell = false): string[] {
   const indent = (ordered ? "   " : "  ").repeat(depth);
   const lines: string[] = [];
   items.forEach((item, i) => {
     const marker = ordered ? `${i + 1}. ` : "- ";
-    lines.push(indent + marker + inline(item.runs ?? []).replace(/\n/g, " "));
+    lines.push(indent + marker + inline(item.runs ?? [], inCell));
     if (item.children && item.children.length > 0) {
-      append(lines, listToMarkdown(item.children, ordered, depth + 1));
+      append(lines, listToMarkdown(item.children, ordered, depth + 1, inCell));
     }
   });
   return lines;
@@ -131,40 +133,81 @@ function cellInline(cell: Any): string {
   const blocks: Any[] = Array.isArray(cell?.blocks) ? cell.blocks : [];
   const parts: string[] = [];
   for (const b of blocks) {
-    if (b?.type === "paragraph" || b?.type === "heading") parts.push(inline(b.runs ?? []));
-    else if (b?.type === "code") parts.push("`" + String(b.text ?? "").replace(/\n/g, " ") + "`");
+    if (b?.type === "paragraph" || b?.type === "heading") parts.push(inline(b.runs ?? [], true));
     else {
-      const md = blockToMarkdown(b);
-      if (md !== null) parts.push(md.replace(/\n/g, " "));
+      const md = blockToMarkdown(b, true);
+      if (md !== null) parts.push(md);
     }
   }
-  return parts.join(" ").replace(/\|/g, "\\|").replace(/\n/g, " ");
+  return escapePipes(oneLine(parts.join(" ")));
+}
+
+/** Every pipe that would end the cell written `\|`. A backslash and the character after it are a pair, as GFM reads them. */
+function escapePipes(markdown: string): string {
+  return markdown.replace(/\\[\s\S]|\|/g, (found) => (found === "|" ? "\\|" : found));
 }
 
 // ── Inline runs → markdown ──────────────────────────────────────────────────
 
-function inline(runs: Run[]): string {
+function inline(runs: Run[], inCell = false): string {
   let out = "";
   for (const run of runs) {
-    out += runToMarkdown(run);
+    out += runToMarkdown(run, inCell);
   }
   return out;
 }
 
-function runToMarkdown(run: Run): string {
+function runToMarkdown(run: Run, inCell: boolean): string {
   if (typeof run?.text !== "string") return "";
   if (run.text === "") return ""; // a bookmark's point, or a field nobody has filled in
-  let s = run.code ? codeSpan(run.text) : escapeText(run.text);
+  const text = oneLine(run.text); // markdown has no line break here
+  let s = run.code ? codeSpan(text, inCell) : escapeText(text);
   if (run.bold) s = `**${s}**`;
   if (run.italic) s = `*${s}*`;
   if (run.strike) s = `~~${s}~~`;
-  if (run.link) s = `[${s}](${run.link})`;
+  if (run.link) s = `[${s}](${inCell ? cellLink(run.link) : run.link})`;
   return s;
 }
 
-function codeSpan(text: string): string {
+const oneLine = (text: string): string => text.replace(/\r\n?|\n/g, " ");
+
+/**
+ * Text as a code span. In a cell its pipes are written `\|` ({@link escapePipes}), which GFM
+ * reads as a pipe in a code span too. After an odd number of backslashes it cannot be: `\\|`
+ * is a backslash and the end of the cell. That backslash and pipe stand as plain text
+ * between two spans.
+ */
+function codeSpan(text: string, inCell: boolean): string {
+  if (inCell && text.includes("\\|")) {
+    const pieces = text.split("|");
+    let out = "";
+    let span = "";
+    pieces.forEach((piece, i) => {
+      if (i === pieces.length - 1) span += piece;
+      else if (!endsInEscape(piece)) span += piece + "|";
+      else {
+        span += piece.slice(0, -1);
+        out += (span === "" ? "" : codeSpan(span, false)) + "\\\\\\|";
+        span = "";
+      }
+    });
+    return out + (span === "" ? "" : codeSpan(span, false));
+  }
   if (!text.includes("`")) return "`" + text + "`";
   return "`` " + text + " ``";
+}
+
+/** A link's address inside a table: a pipe or a line end in it would end the cell or the row. */
+function cellLink(link: string): string {
+  const pieces = link.replace(/\r/g, "%0D").replace(/\n/g, "%0A").split("|");
+  return pieces.map((piece, i) => (i === pieces.length - 1 ? piece : piece + (endsInEscape(piece) ? "%7C" : "|"))).join("");
+}
+
+/** Whether a text ends in an odd number of backslashes. */
+function endsInEscape(text: string): boolean {
+  let at = text.length;
+  while (at > 0 && text[at - 1] === "\\") at--;
+  return (text.length - at) % 2 === 1;
 }
 
 function escapeText(text: string): string {
