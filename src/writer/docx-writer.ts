@@ -19,7 +19,7 @@ import { Schema, type Stretch } from "../schema/schema";
 import { allRuns, foldCase } from "../schema/run-walk";
 import { zipSync, type ZipFile } from "../zip";
 import { columnCount, columnGeometry, columnTextTwips } from "../schema/columns";
-import { isPlainObject } from "../util";
+import { isPlainObject, phpTrim } from "../util";
 import { DEFAULT_ASPECT, chartSpec, chartTitle } from "../helpers/chart";
 import { chartRelsXml, chartXml, workbookParts } from "./chart-part";
 
@@ -181,11 +181,6 @@ function band(spec: unknown): Band | null {
   if (left === "" && center === "" && right === "") return null;
   const size = isNum(s.size) && s.size > 0 ? s.size : 9;
   return { left, center, right, size, color: hex(s.color) ?? "6B7280" };
-}
-
-/** PHP's trim(): only " \t\n\r\0\x0B", not JavaScript's wider whitespace. */
-function phpTrim(s: string): string {
-  return s.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, "");
 }
 
 /** A band slot key's Word reference type and the part number it is written as. */

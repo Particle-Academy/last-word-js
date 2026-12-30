@@ -5,19 +5,23 @@
  * `Markdown\MarkdownBridge::fromMarkdown`.
  */
 
-import { append } from "../util";
+import { MAX_NESTING } from "../schema/nesting";
 import { mergeRuns } from "../reader/docx-reader";
 import type { Block, Doc, ListItem, Run } from "../schema/types";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const HEADING_RE = /^(#{1,6})\s+(.*)$/;
+// With `s`, U+2028 is text in a line, as it is in PHP; without it, each space of a long run is tried as the last.
+const HEADING_RE = /^(#{1,6})\s+(.*)$/s;
 const HR_RE = /^(-{3,}|\*{3,}|_{3,})\s*$/;
 const FENCE_RE = /^```(.*)$/;
-const LIST_RE = /^(\s*)([-*+]|\d{1,9}\.)\s+(.*)$/;
+const LIST_RE = /^(\s*)([-*+]|\d{1,9}\.)\s+(.*)$/s;
 const IMAGE_LINE_RE = /^!\[((?:\\.|[^\]\\])*)\]\(([^)]*)\)\s*$/;
-const TABLE_SEP_RE = /^\s*\|?(\s*:?-{3,}:?\s*\|)*\s*:?-{3,}:?\s*\|?\s*$/;
+const TABLE_SEP_CELL_RE = /^:?-{3,}:?$/;
+
+/** Quotes in quotes a document may hold: what is deeper is read as text of the last one. */
+const MAX_QUOTES = MAX_NESTING / 2;
 
 export function fromMarkdown(markdown: string): Doc {
   const lines = String(markdown ?? "")
@@ -26,7 +30,7 @@ export function fromMarkdown(markdown: string): Doc {
   return { blocks: parseBlocks(lines) };
 }
 
-function parseBlocks(lines: string[]): Block[] {
+function parseBlocks(lines: string[], quotes = 0): Block[] {
   const blocks: Block[] = [];
   let i = 0;
 
@@ -78,15 +82,15 @@ function parseBlocks(lines: string[]): Block[] {
     if (line.startsWith(">")) {
       const inner: string[] = [];
       while (i < lines.length && lines[i]!.startsWith(">")) {
-        inner.push(lines[i]!.replace(/^> ?/, ""));
+        inner.push(lines[i]!.replace(quotes + 1 < MAX_QUOTES ? /^> ?/ : /^[> ]+/, ""));
         i++;
       }
-      blocks.push({ type: "quote", blocks: parseBlocks(inner) });
+      blocks.push({ type: "quote", blocks: parseBlocks(inner, quotes + 1) });
       continue;
     }
 
     // Table
-    if (line.trimStart().startsWith("|") && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1]!)) {
+    if (line.trimStart().startsWith("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1]!)) {
       const rows: Any[] = [];
       const headerCells = splitTableRow(line);
       rows.push({ header: true, cells: headerCells });
@@ -184,7 +188,6 @@ function buildListBlock(entries: { indent: number; ordered: boolean; content: st
 function splitTableRow(line: string): Any[] {
   let s = line.trim();
   if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
 
   const cells: string[] = [];
   let buf = "";
@@ -198,13 +201,24 @@ function splitTableRow(line: string): Any[] {
     if (ch === "|") {
       cells.push(buf);
       buf = "";
+      if (i === s.length - 1) return cells.map(tableCell); // the pipe that ends the row
       continue;
     }
     buf += ch;
   }
   cells.push(buf);
 
-  return cells.map((cell) => ({ blocks: [{ type: "paragraph", runs: parseInline(cell.trim()) }] }));
+  return cells.map(tableCell);
+}
+
+const tableCell = (text: string): Any => ({ blocks: [{ type: "paragraph", runs: parseInline(text.trim()) }] });
+
+/** `| --- | :---: |`, the outer pipes optional. */
+function isTableSeparator(line: string): boolean {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").every((cell) => TABLE_SEP_CELL_RE.test(cell.trim()));
 }
 
 // ── Inline tokenizer ────────────────────────────────────────────────────────
@@ -212,25 +226,63 @@ function splitTableRow(line: string): Any[] {
 const PUNCT_RE = /[!-/:-@[-`{-~]/;
 const WORD_RE = /[A-Za-z0-9_]/;
 
+/** The words of a link being read: what holds around them, and where the text goes on. */
+interface OpenLink {
+  resume: number;
+  start: number;
+  len: number;
+  url: string | undefined;
+  marks: Marks;
+  outer: Marks;
+}
+
+interface Marks {
+  bold: boolean;
+  italic: boolean;
+  strike: boolean;
+}
+
+const NO_MARKS: Marks = { bold: false, italic: false, strike: false };
+
+/**
+ * One line of markdown as runs, in one pass: the partner of a bracket and the end of a code
+ * span come from an index of the text (`Partners`), as looking for each from where it opens
+ * costs the rest of the text every time. The words of a link are read in place, not by a
+ * call for each link in a link.
+ */
 export function parseInline(text: string): Run[] {
   const runs: Run[] = [];
+  const partners = new Partners(text);
+  const links: OpenLink[] = [];
   let buf = "";
-  let bold = false;
-  let italic = false;
-  let strike = false;
+  let { bold, italic, strike } = NO_MARKS;
   let i = 0;
-  const len = text.length;
+  // The words being read: those of the link that is open, or the whole text.
+  let start = 0;
+  let len = text.length;
+  let outer = NO_MARKS;
+  let url: string | undefined;
 
+  const marks = (): Marks => ({ bold: bold || outer.bold, italic: italic || outer.italic, strike: strike || outer.strike });
   const flush = (): void => {
     if (buf !== "") {
-      runs.push(makeRun(buf, bold, italic, strike, false, undefined));
+      runs.push(makeRun(buf, marks(), false, url));
       buf = "";
     }
   };
 
-  while (i < len) {
+  for (;;) {
+    if (i >= len) {
+      flush();
+      const link = links.pop();
+      if (link === undefined) break;
+      ({ resume: i, start, len, url, outer } = link);
+      ({ bold, italic, strike } = link.marks);
+      continue;
+    }
+
     const ch = text[i]!;
-    const two = text.slice(i, i + 2);
+    const two = i + 1 < len ? ch + text[i + 1]! : ch;
 
     // Backslash escape
     if (ch === "\\" && i + 1 < len && PUNCT_RE.test(text[i + 1]!)) {
@@ -241,18 +293,16 @@ export function parseInline(text: string): Run[] {
 
     // Code span (single or multi-backtick fence)
     if (ch === "`") {
-      const fence = /^`+/.exec(text.slice(i))![0];
-      const end = text.indexOf(fence, i + fence.length);
-      if (end >= 0) {
+      const span = partners.codeSpan(i, len);
+      buf += "`".repeat(span.literal);
+      i += span.literal;
+      if (span.fence > 0) {
         flush();
-        let content = text.slice(i + fence.length, end);
-        if (fence.length > 1) content = content.replace(/^ /, "").replace(/ $/, "");
-        runs.push(makeRun(content, bold, italic, strike, true, undefined));
-        i = end + fence.length;
-        continue;
+        let content = text.slice(i + span.fence, span.end);
+        if (span.fence > 1) content = content.replace(/^ /, "").replace(/ $/, "");
+        runs.push(makeRun(content, marks(), true, url));
+        i = span.end + span.fence;
       }
-      buf += ch;
-      i++;
       continue;
     }
 
@@ -282,7 +332,7 @@ export function parseInline(text: string): Run[] {
 
     // Italic via _ (word-boundary aware so snake_case survives)
     if (ch === "_") {
-      const prev = i > 0 ? text[i - 1]! : " ";
+      const prev = i > start ? text[i - 1]! : " ";
       const next = i + 1 < len ? text[i + 1]! : " ";
       if ((!italic && !WORD_RE.test(prev)) || (italic && !WORD_RE.test(next))) {
         flush();
@@ -297,18 +347,15 @@ export function parseInline(text: string): Run[] {
 
     // Link
     if (ch === "[") {
-      const match = matchLink(text, i);
+      const match = partners.link(i, len);
       if (match) {
         flush();
-        const inner = parseInline(match.label);
-        for (const run of inner) {
-          run.link = match.url;
-          if (bold) run.bold = true;
-          if (italic) run.italic = true;
-          if (strike) run.strike = true;
-        }
-        append(runs, inner);
-        i = match.end;
+        links.push({ resume: match.end, start, len, url, marks: { bold, italic, strike }, outer });
+        outer = marks();
+        ({ bold, italic, strike } = NO_MARKS);
+        url ??= match.url; // of a link in a link, the outer one holds
+        start = ++i;
+        len = match.labelEnd;
         continue;
       }
       buf += ch;
@@ -317,10 +364,10 @@ export function parseInline(text: string): Run[] {
     }
 
     // Inline image: degrade to its alt text (the model has no inline images).
-    if (ch === "!" && text[i + 1] === "[") {
-      const match = matchLink(text, i + 1);
+    if (ch === "!" && text[i + 1] === "[" && i + 1 < len) {
+      const match = partners.link(i + 1, len);
       if (match) {
-        buf += match.label.replace(/\\([[\]\\])/g, "$1");
+        buf += text.slice(i + 2, match.labelEnd).replace(/\\([[\]\\])/g, "$1");
         i = match.end;
         continue;
       }
@@ -329,59 +376,81 @@ export function parseInline(text: string): Run[] {
     buf += ch;
     i++;
   }
-  flush();
 
   return mergeRuns(runs);
 }
 
-function makeRun(
-  text: string,
-  bold: boolean,
-  italic: boolean,
-  strike: boolean,
-  code: boolean,
-  link: string | undefined,
-): Run {
+/** Where in a line of markdown a link and a code span end, each found once. */
+class Partners {
+  /** For each "[" the "]" that closes it, and for each "(" after one the ")" that ends the address; 0 for none. */
+  private closes: Uint32Array | null = null;
+  /** Every run of backticks as [start, length], and the first that may still lie ahead. */
+  private ticks: [number, number][] | null = null;
+  private tick = 0;
+
+  constructor(private readonly text: string) {}
+
+  link(at: number, limit: number): { labelEnd: number; url: string; end: number } | null {
+    const closes = (this.closes ??= this.index());
+    const labelEnd = closes[at]!;
+    if (labelEnd === 0 || labelEnd >= limit || this.text[labelEnd + 1] !== "(") return null;
+    const end = closes[labelEnd + 1]!;
+    if (end === 0 || end >= limit) return null;
+    return { labelEnd, url: this.text.slice(labelEnd + 2, end), end: end + 1 };
+  }
+
+  private index(): Uint32Array {
+    const { text } = this;
+    const closes = new Uint32Array(text.length);
+    const brackets: number[] = [];
+    let parens: number[] = [];
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === "\\") i++;
+      else if (ch === "[") brackets.push(i);
+      else if (ch === "]") {
+        const open = brackets.pop();
+        if (open !== undefined) closes[open] = i;
+        if (text[i + 1] === "(") parens.push(i + 1);
+      } else if (ch === ")") {
+        for (const open of parens) closes[open] = i;
+        parens = [];
+      }
+    }
+    return closes;
+  }
+
+  /**
+   * What the backticks at `at` are: `literal` of them are text, then a fence of `fence` (0 for
+   * none) whose code ends at `end`. The longest fence that something closes, as a search for
+   * the whole run, then for one less, and so on, would find.
+   */
+  codeSpan(at: number, limit: number): { literal: number; fence: number; end: number } {
+    const { text } = this;
+    let run = 0;
+    while (at + run < limit && text[at + run] === "`") run++;
+    const ticks = (this.ticks ??= [...text.matchAll(/`+/g)].map((m) => [m.index, m[0].length]));
+    while (this.tick < ticks.length && ticks[this.tick]![0] < at + run) this.tick++;
+    let best: [number, number] | null = null;
+    for (let t = this.tick; t < ticks.length && ticks[t]![0] < limit; t++) {
+      const [, length] = ticks[t]!;
+      if (best === null || length > best[1]) best = ticks[t]!;
+      if (length >= run) break;
+    }
+    if (best === null) return { literal: run, fence: 0, end: 0 };
+    const fence = Math.min(run, best[1]);
+    return { literal: run - fence, fence, end: best[0] };
+  }
+}
+
+function makeRun(text: string, { bold, italic, strike }: Marks, code: boolean, link: string | undefined): Run {
   const run: Run = { text };
   if (bold) run.bold = true;
   if (italic) run.italic = true;
   if (strike) run.strike = true;
   if (code) run.code = true;
-  if (link) run.link = link;
+  if (link !== undefined) run.link = link;
   return run;
-}
-
-function matchLink(text: string, start: number): { label: string; url: string; end: number } | null {
-  let depth = 0;
-  let labelEnd = -1;
-  for (let j = start; j < text.length; j++) {
-    const ch = text[j]!;
-    if (ch === "\\") {
-      j++;
-      continue;
-    }
-    if (ch === "[") depth++;
-    else if (ch === "]") {
-      depth--;
-      if (depth === 0) {
-        labelEnd = j;
-        break;
-      }
-    }
-  }
-  if (labelEnd < 0 || text[labelEnd + 1] !== "(") return null;
-
-  for (let k = labelEnd + 2; k < text.length; k++) {
-    const ch = text[k]!;
-    if (ch === "\\") {
-      k++;
-      continue;
-    }
-    if (ch === ")") {
-      return { label: text.slice(start + 1, labelEnd), url: text.slice(labelEnd + 2, k), end: k + 1 };
-    }
-  }
-  return null;
 }
 
 /** Keep `language` before `text` for stable JSON output (cosmetic only). */

@@ -44,6 +44,32 @@ export function asText(v: unknown): string {
   }
 }
 
+/**
+ * PHP `trim()` with its default characters: space, tab, LF, CR, NUL and vertical tab, not
+ * JavaScript's wider white space. A loop and not a pattern: `[...]+$` starts again at every
+ * character of a long run of spaces that something follows, so 80 KB of them in a file held
+ * a read for eight seconds.
+ */
+export function phpTrim(s: string): string {
+  return trimEndOf(trimStartOf(s, PHP_SPACE), PHP_SPACE);
+}
+
+const PHP_SPACE = " \t\n\r\0\x0B";
+
+/** PHP `ltrim($s, $chars)`, in one pass. */
+export function trimStartOf(s: string, chars: string): string {
+  let start = 0;
+  while (start < s.length && chars.includes(s[start]!)) start++;
+  return s.slice(start);
+}
+
+/** PHP `rtrim($s, $chars)`, in one pass. */
+export function trimEndOf(s: string, chars: string): string {
+  let end = s.length;
+  while (end > 0 && chars.includes(s[end - 1]!)) end--;
+  return s.slice(0, end);
+}
+
 /** A deep copy that shares its strings with the original: structuredClone() copies one for each place it is in. */
 export function clone<T>(v: T, copies = new Map<unknown, unknown>()): T {
   if (typeof v !== "object" || v === null) {

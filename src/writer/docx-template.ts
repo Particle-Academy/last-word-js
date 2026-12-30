@@ -192,7 +192,7 @@ function partNames(wanted: unknown): Set<string> {
  */
 function idsIn(stylesXml: string): Set<string> {
   const ids = new Set<string>();
-  const pattern = /<w:style\b[^>]*\sw:styleId="([^"]*)"/g;
+  const pattern = /<w:style\b[^<>]*\sw:styleId="([^"]*)"/g;
 
   for (const match of stylesXml.matchAll(pattern)) {
     ids.add(decodeEntities(match[1]!));

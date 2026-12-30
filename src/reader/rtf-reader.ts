@@ -36,11 +36,11 @@
  * by what remains; numeric parameters are bounded; every read is in range.
  */
 
-import { append } from "../util";
+import { append, phpTrim, trimEndOf } from "../util";
 import type { Block, Doc } from "../schema/types";
 import { DEFAULT_CODE_PAGE, REPLACEMENT, decodeCodePage, fromCodePoint } from "./code-page";
 import { hyperlink } from "./doc-reader";
-import { Structure, phpTrim, type ListEntry } from "./structure";
+import { Structure, type ListEntry } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -175,7 +175,7 @@ export class RtfReader {
   private rowCells: Any[] = [];
   private cellBlocks: Block[] = [];
   private rowHeader = false;
-  private fields: { instruction: string }[] = [];
+  private fields: { instruction: string; link?: string | null }[] = [];
   private styles = new Map<string, Style>();
   private styleEntry: StyleEntry | null = null;
   private lists = new Map<number, number[]>();
@@ -281,7 +281,7 @@ export class RtfReader {
       if (e.i) flags.italic = true;
       if (e.ul) flags.underline = true;
       if (e.strike) flags.strike = true;
-      this.styles.set(e.key, { name: phpTrim(e.name.replace(/;+$/, "")), flags, outline: e.outline });
+      this.styles.set(e.key, { name: phpTrim(trimEndOf(e.name, ";")), flags, outline: e.outline });
       this.styleEntry = null;
     }
     if (closing.dest === "listlevel" && this.state.dest === "list") {
@@ -384,7 +384,8 @@ export class RtfReader {
         state.dest = destination;
         const field = this.fields[this.fields.length - 1];
         if (word === "fldrslt" && field !== undefined) {
-          state.link = hyperlink(field.instruction) ?? state.link;
+          if (field.link === undefined) field.link = hyperlink(field.instruction); // read once, however many results it has
+          state.link = field.link ?? state.link;
         }
         return;
       }

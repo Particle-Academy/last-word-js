@@ -30,14 +30,14 @@
  * is walked with a depth limit.
  */
 
-import { append } from "../util";
+import { append, phpTrim, trimEndOf, trimStartOf } from "../util";
 import { Schema } from "../schema/schema";
 import type { Block, Doc } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { DOCUMENT, TEMPLATE, sourceKind, type SourceKind } from "../zip/office-template";
 import { isElement, parseDom, textContent, type DomElement } from "./odt/xml-dom";
 import { declaresDoctype, decodePart } from "./part-xml";
-import { Structure, clamp, phpInt, phpTrim, type ListEntry } from "./structure";
+import { Structure, clamp, phpInt, type ListEntry } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -276,9 +276,9 @@ export class OdtReader {
     // ODF collapses white space in text nodes and ignores it at the edges of a
     // paragraph; spaces written as text:s are real.
     if (raw.length > 0) {
-      if (raw[0]!.collapsible) raw[0]!.text = raw[0]!.text.replace(/^ +/, "");
+      if (raw[0]!.collapsible) raw[0]!.text = trimStartOf(raw[0]!.text, " ");
       const last = raw[raw.length - 1]!;
-      if (last.collapsible) last.text = last.text.replace(/ +$/, "");
+      if (last.collapsible) last.text = trimEndOf(last.text, " ");
     }
 
     return Structure.mergeRuns(
@@ -297,7 +297,7 @@ export class OdtReader {
         // A collapsed space right after another one is a single space.
         const last = out[out.length - 1];
         if (last !== undefined && last.text.endsWith(" ") && text.startsWith(" ") && last.collapsible) {
-          text = text.replace(/^ +/, "");
+          text = trimStartOf(text, " ");
         }
         push(out, text, flags, link, true);
         continue;

@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **A small hostile file or text can no longer keep a reader busy.** `trim` was a pattern that
+  took time with the square of the length on a long run of spaces inside a text: 60 KB of
+  spaces in a .doc, .odt or .rtf paragraph or title, or in a .docx header, took 5 to 11
+  seconds, as did `;` in an RTF style name, and writing such a text in a table of contents or
+  a field. In `fromMarkdown()` the same went for a long run of `[` or `![` and for spaces in
+  the second line of a table. All of them now take the time their length takes (milliseconds),
+  and read the same. **Consumer action:** none; update if you read files or markdown from others.
+- **Quotes in quotes in markdown end at 120 deep.** What is quoted deeper is read as text of
+  the 120th quote. Past 120 such a document could not be written, and past a few thousand the call threw.
+  **Consumer action:** none.
+
 ## [0.19.1] - 2026-12-27
 
 ### Changed

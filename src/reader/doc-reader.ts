@@ -28,12 +28,12 @@
  * damaged container raises a plain `Error` naming what was wrong.
  */
 
-import { append } from "../util";
+import { append, phpTrim } from "../util";
 import { UnsupportedFormatException } from "../exceptions";
 import type { Block, Doc } from "../schema/types";
 import { CompoundFile } from "./doc/compound-file";
 import { WordBinary, type ParagraphProps } from "./doc/word-binary";
-import { Structure, phpTrim, type ListEntry } from "./structure";
+import { Structure, type ListEntry } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -80,13 +80,14 @@ export class DocReader {
   private consume(char: string, fc: number): void {
     switch (char) {
       case "\x13": // field begin
-        this.fields.push({ instruction: "", inResult: false, link: null });
+        // A field without a target of its own shows the one of the field around it.
+        this.fields.push({ instruction: "", inResult: false, link: this.fields[this.fields.length - 1]?.link ?? null });
         return;
       case "\x14": { // field separator: instruction done, result follows
         const top = this.fields[this.fields.length - 1];
-        if (top !== undefined) {
+        if (top !== undefined && !top.inResult) {
           top.inResult = true;
-          top.link = hyperlink(top.instruction);
+          top.link = hyperlink(top.instruction) ?? top.link;
         }
         return;
       }
@@ -136,8 +137,7 @@ export class DocReader {
   }
 
   private append(text: string, fc: number): void {
-    let link: string | null = null;
-    for (let i = this.fields.length - 1; i >= 0 && link === null; i--) link = this.fields[i]!.link;
+    const link = this.fields[this.fields.length - 1]?.link ?? null;
     const flags = this.word.charactersAt(fc);
 
     // One entry per formatting change, not per character.

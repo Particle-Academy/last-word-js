@@ -27,14 +27,14 @@ import { Shapes } from "../schema/shapes";
 import { innerTwips } from "../writer/shape-xml";
 import { Schema } from "../schema/schema";
 import { HEX, cleanBorders } from "../schema/checks";
-import { append } from "../util";
+import { append, phpTrim } from "../util";
 import { columnCount, columnTextTwips, fitColumns, textTwips } from "../schema/columns";
 import { readWithinNesting } from "../schema/nesting";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
 import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, NS_CHARTEX, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
-import { phpInt, phpTrim } from "./structure";
+import { phpInt } from "./structure";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;

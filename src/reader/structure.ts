@@ -106,11 +106,6 @@ function sameFormat(a: Any, b: Any): boolean {
   return Object.keys(a).join() === Object.keys(b).join();
 }
 
-/** PHP `trim()` with its default character set: space, tab, LF, CR, NUL, vertical tab. */
-export function phpTrim(s: string): string {
-  return s.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, "");
-}
-
 /** PHP `(int)` of a string: leading white space, an optional sign, digits; anything else is 0. */
 export function phpInt(s: string | undefined | null): number {
   const m = /^[ \t\n\r\v\f]*([+-]?\d+)/.exec(s ?? "");

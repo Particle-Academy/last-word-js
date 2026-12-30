@@ -35,6 +35,7 @@
  * available, never trusted to size a loop on their own.
  */
 
+import { phpTrim } from "../../util";
 import { UnsupportedFormatException } from "../../exceptions";
 import { decodeCodePage, fromCodePoint } from "../code-page";
 import { CompoundFile, u16, u32 } from "./compound-file";
@@ -160,7 +161,7 @@ export class WordBinary {
     const sti = this.styleIds[istd];
     if (sti !== undefined && sti >= STI_HEADING_FIRST && sti <= STI_HEADING_LAST) return sti;
     // A user style named "Heading N" (as some converters write) is a heading too.
-    const m = /^heading[ \t\n\v\f\r]*([1-9])\n?$/i.exec(phpTrimName(this.styleNames[istd] ?? ""));
+    const m = /^heading[ \t\n\v\f\r]*([1-9])\n?$/i.exec(phpTrim(this.styleNames[istd] ?? ""));
     return m ? Number(m[1]) : null;
   }
 
@@ -480,10 +481,6 @@ function utf16(raw: Uint8Array): string {
   let out = "";
   for (let i = 0; i + 1 < raw.length; i += 2) out += fromCodePoint(u16(raw, i));
   return out;
-}
-
-function phpTrimName(s: string): string {
-  return s.replace(/^[ \t\n\r\0\x0B]+|[ \t\n\r\0\x0B]+$/g, "");
 }
 
 function s16(b: Uint8Array, o: number): number {
