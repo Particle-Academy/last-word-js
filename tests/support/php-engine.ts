@@ -2,13 +2,16 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect } from "vitest";
+import { expect, vi } from "vitest";
 import { Agent, unzipSync } from "../../src";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
 const SCRIPT = join(__dirname, "..", "..", "scripts", "php-diff.php");
+
+// These tests start PHP, which takes seconds when every file runs at once; what is timed has its own limit.
+vi.setConfig({ testTimeout: 60_000 });
 
 function php(args: string[]): string {
   return execFileSync("php", args, { shell: true, maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
