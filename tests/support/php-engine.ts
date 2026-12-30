@@ -66,14 +66,14 @@ export function errorsOf(errors: Any[], only?: RegExp): Any[] {
 
 /**
  * A written document's parts, less what parity.test.ts's ledger already records: the
- * numbering part, styles both engines have always written their own way, `w:history` on a
- * link and the ListParagraph style. Content types are a set: PHP always declares png and jpeg.
+ * numbering part, styles both engines have always written their own way and `w:history` on a
+ * link. Content types are a set: PHP always declares png and jpeg.
  */
 export function partsOf(bytes: Uint8Array): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [name, data] of Object.entries(unzipSync(bytes))) {
     if (name === "word/numbering.xml") continue;
-    const text = Buffer.from(data).toString("latin1").split(' w:history="1"').join("").split('<w:pStyle w:val="ListParagraph"/>').join("");
+    const text = Buffer.from(data).toString("latin1").split(' w:history="1"').join("");
     out[name] = name === "word/styles.xml"
         ? [...text.matchAll(/<w:style [^>]*w:styleId="(?:TOC|Comment|Footnote)[^"]*">.*?<\/w:style>/g)].map((m) => m[0]).join("\n")
         :

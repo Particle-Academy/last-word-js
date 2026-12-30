@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING: a document that does not say how it looks now looks as it does from PHP and Python.** Three
+  defaults of this package differed: heading 1 is 18pt (was 20pt), inline code is 10pt (was the size of the
+  text around it), and the items of a list stand against each other (were 8pt apart). List items use the
+  `ListParagraph` style, so a template's own list style applies to them. The same model must look the same
+  from each package, now that `read()` returns the formatting of a file's styles (below).
+  **Consumer action:** none if the new look is fine. To keep the old one, set `size: 20` on the runs of a
+  level 1 heading, `size` on inline code and `spaceAfter: 8` on list items, or write onto a `template`.
+
 ## [0.19.2] - 2026-12-30
 
 ### Fixed

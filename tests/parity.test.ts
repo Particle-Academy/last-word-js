@@ -294,29 +294,7 @@ const DOCS: Record<string, unknown> = {
  * stops being true fails too, so it cannot rot into a permanent excuse.
  */
 const KNOWN_DIVERGENT_PARTS: Record<string, string> = {
-  /**
-   * THE SERIOUS ONE. This is the document body — not boilerplate — so the two
-   * engines are emitting materially different documents for the same input.
-   * Three distinct causes, and they drift in BOTH directions, which rules out
-   * "one engine is simply ahead":
-   *
-   *   hyperlink  the port emits w:history="1"; PHP does not
-   *   list       PHP emits <w:pStyle w:val="ListParagraph"/>; the port does not
-   *   table      the port references <w:tblStyle w:val="LastWordTable"/>; PHP
-   *              inlines <w:tblBorders> instead
-   *
-   * The table difference is the one a reader can SEE: borders coming from a
-   * named style versus borders written into the table properties. Combined with
-   * the styles.xml divergence below, a table written by one backend and a table
-   * written by the other are not the same object.
-   *
-   * Recorded rather than fixed because choosing between a named style and inline
-   * borders changes rendered output for every existing consumer, and that is the
-   * pair owner's call. It is the headline finding of this suite's first run.
-   */
-  "word/document.xml":
-    "Lists, tables and hyperlinks are built differently by the two engines — see " +
-    "the block comment above. User-visible for tables.",
+  "word/document.xml": 'Hyperlinks only: the port emits w:history="1", as Word does; PHP does not.',
 
   "[Content_Types].xml":
     "PHP declares Default extensions for png/jpeg unconditionally; the port only " +
@@ -325,35 +303,24 @@ const KNOWN_DIVERGENT_PARTS: Record<string, string> = {
     "which works.",
 
   /**
-   * THREE causes, not one. This entry named only the first until 2026-10-07, when
-   * adding template binding (last-word#3) required reading both engines' style
-   * sets side by side. **A ledger entry that understates is the thing this file
-   * exists to prevent**, so the other two are written down:
+   * TWO causes:
    *
-   *   1. w:eastAsia      the port emits it alongside w:ascii/w:hAnsi/w:cs in the
-   *                      default run properties; PHP omits it.
-   *   2. Heading1 SIZE   the port writes 40 half-points (20pt), PHP 36 (18pt).
-   *                      Levels 2-6 agree. **User-visible**: the same document
-   *                      gets a different top heading size from each engine.
-   *   3. MISSING STYLES  PHP defines `Title` and `ListParagraph`; the port defines
-   *                      neither. `ListParagraph` pairs with the document.xml
-   *                      difference above (PHP emits the pStyle, the port does
-   *                      not), so the port is self-consistent -- but a HOUSE
-   *                      TEMPLATE's "Title" and "List Paragraph" styles therefore
-   *                      bind in PHP and have nothing to bind to here.
+   *   1. w:eastAsia     the port emits it alongside w:ascii/w:hAnsi/w:cs in the
+   *                     default run properties; PHP omits it. Arguably better in the
+   *                     port: without an eastAsia font Word picks its own for CJK runs.
+   *   2. MISSING STYLE  PHP defines `Title`, which neither engine writes a paragraph
+   *                     in; the port does not define it.
    *
-   * (1) is arguably better in the port: without an eastAsia font Word picks its
-   * own for CJK runs, which is exactly the text the `unicode` case exercises.
-   * (2) and (3) are drift rather than a decision either way.
+   * Heading 1's size, inline code's size and `ListParagraph` were three more until the
+   * reader began to say what a file is set in: a model that says nothing then has to look
+   * the same from every engine. The test below holds them together.
    *
-   * Recorded rather than fixed, for the same reason as the table difference:
-   * changing either engine's style set changes rendered output for every existing
+   * Recorded rather than fixed: changing either engine's style set changes rendered output for every existing
    * consumer, and that is the pair owner's call.
    */
   "word/styles.xml":
-    'Three causes: the port emits w:eastAsia="Calibri" where PHP omits it; ' +
-    "Heading1 is 40 half-points here and 36 in PHP (user-visible); and PHP " +
-    "defines Title + ListParagraph, which the port does not. See the comment above.",
+    'Two causes: the port emits w:eastAsia="Calibri" where PHP omits it, and PHP ' +
+    "defines Title, which the port does not. See the comment above.",
 
   "word/numbering.xml":
     '<w:multiLevelType w:val="hybridMultilevel"/> is present in the port and absent ' +
@@ -413,6 +380,23 @@ describe.skipIf(!HAS_PHP)("cross-engine writer parity (PHP vs TS)", () => {
       tsParts: unzipSync(Agent.toBytes(doc)),
     };
   };
+
+  it("gives a document that says nothing PHP's look", () => {
+    const runs = [{ text: "x" }, { text: "y", code: true }];
+    const { phpParts, tsParts } = writeBoth("look", {
+      blocks: [
+        { type: "heading", level: 1, runs },
+        { type: "list", items: [{ runs }, { runs, spaceAfter: 4, align: "center" }] },
+      ],
+    });
+    const text = (parts: Record<string, Uint8Array>, name: string): string => new TextDecoder().decode(parts[name]);
+    const sets = (parts: Record<string, Uint8Array>, id: string): string[] =>
+      text(parts, "word/styles.xml").split(`w:styleId="${id}">`)[1]!.split("</w:style>")[0]!.match(/<w:[pr]Pr>.*/)!.slice(0, 1);
+    for (const id of ["Heading1", "Heading2", "Heading6", "Quote", "CodeBlock", "ListParagraph", "InlineCode", "Hyperlink"]) {
+      expect(sets(tsParts, id), id).toEqual(sets(phpParts, id));
+    }
+    expect(text(tsParts, "word/document.xml")).toBe(text(phpParts, "word/document.xml"));
+  });
 
   for (const [name, doc] of Object.entries(DOCS)) {
     it(`emits the same OOXML parts: ${name}`, () => {
@@ -489,7 +473,9 @@ describe.skipIf(!HAS_PHP)("cross-engine writer parity (PHP vs TS)", () => {
   it("the known-divergence list is accurate and only shrinks", () => {
     // A stale entry is worse than none: it would keep excusing a part that has
     // since been reconciled, and quietly re-open the hole if it regressed.
-    const { phpParts, tsParts } = writeBoth("ledger", DOCS.structure);
+    const link = { type: "paragraph", runs: [{ text: "a link", link: "https://example.com/" }] };
+    const structure = DOCS.structure as { blocks: unknown[] };
+    const { phpParts, tsParts } = writeBoth("ledger", { ...structure, blocks: [...structure.blocks, link] });
     const dec = new TextDecoder();
 
     const actuallyDiffering = Object.keys(phpParts).filter(

@@ -20,12 +20,8 @@ import { generatedTemplate, templateWithoutStyles, TEMPLATE_FONT, TEMPLATE_HEADI
  * colours — a wrong answer that looks deliberate.
  *
  * ONE DIFFERENCE FROM THE PHP ENGINE, and it is pre-existing rather than
- * introduced here: this engine does not emit `<w:pStyle w:val="ListParagraph"/>`
- * on list paragraphs and defines no `ListParagraph` or `Title` style, where PHP
- * does both (recorded in `parity.test.ts`'s KNOWN_DIVERGENT_PARTS). So a
- * template's List Paragraph and Title styles bind in PHP and have nothing to bind
- * to here. Reported upstream; reconciling it changes rendered output for existing
- * consumers in whichever engine moves, which is the pair owner's call.
+ * introduced here: this engine defines no `Title` style, where PHP does (recorded
+ * in `parity.test.ts`'s KNOWN_DIVERGENT_PARTS). Neither writes a paragraph in it.
  */
 type Any = Record<string, unknown>;
 

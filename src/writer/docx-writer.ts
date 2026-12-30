@@ -1216,7 +1216,7 @@ export class DocxWriter {
 
   /**
    * Paragraph properties, in CT_PPr order:
-   * pStyle, keepNext, numPr, pBdr, shd, spacing, ind, jc, outlineLvl.
+   * pStyle, keepNext, numPr, pBdr, shd, spacing, ind, contextualSpacing, jc, outlineLvl.
    */
   private pPr(block: Any, style: string | null, numPr: string | null = null): string {
     let inner = this.pPrInner(block, style, numPr);
@@ -1261,6 +1261,9 @@ export class DocxWriter {
     const right = twips(block?.indentRight);
     if (right !== null) ind += ` w:right="${right}"`;
     if (ind !== "") inner += `<w:ind${ind}/>`;
+    // A list item sits against the next one (its style's contextual spacing) until it says
+    // how far apart they are.
+    if (numPr && (before !== null || after !== null)) inner += `<w:contextualSpacing w:val="0"/>`;
 
     const align = block?.align;
     if (typeof align === "string" && align !== "left") {
@@ -1608,7 +1611,7 @@ export class DocxWriter {
     let out = "";
     for (const item of items) {
       const numPr = `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr>`;
-      out += this.paragraph(this.pPr(item, null, numPr), this.renderRuns(item.runs ?? []));
+      out += this.paragraph(this.pPr(item, "ListParagraph", numPr), this.renderRuns(item.runs ?? []));
       if (item.children && item.children.length > 0) {
         out += this.renderList(item.children, ordered, depth + 1);
       }
@@ -2083,7 +2086,7 @@ export class DocxWriter {
    * determinism suite and the PHP parity suite both check.
    */
   private styleDefinitions(doc: Doc): Record<string, string> {
-    const headingSizes = [40, 32, 28, 26, 24, 22];
+    const headingSizes = [36, 32, 28, 26, 24, 22];
     const styles: Record<string, string> = {};
 
     styles["Normal"] =
@@ -2112,9 +2115,13 @@ export class DocxWriter {
       `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>` +
       `<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>`;
 
+    styles["ListParagraph"] =
+      `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/>` +
+      `<w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:contextualSpacing/></w:pPr></w:style>`;
+
     styles["InlineCode"] =
       `<w:style w:type="character" w:styleId="InlineCode"><w:name w:val="Inline Code"/>` +
-      `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>` +
+      `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/>` +
       `<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/></w:rPr></w:style>`;
 
     styles["Hyperlink"] =
