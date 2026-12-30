@@ -198,8 +198,9 @@ const BANDS: Record<string, Record<string, string | Uint8Array | null>> = {
 describe("a header or footer read back as blocks", () => {
   it("reads a letterhead's logo and address, and the footer's link", () => {
     const page = Agent.read(letterhead()).page as Any;
-    expect(page.header).toEqual({ blocks: [IMAGE, { type: "paragraph", runs: [{ text: "1 Example Street" }] }] });
-    expect(page.footer).toEqual({ left: "example.com" });
+    // Its styles name no spacing, size or colour, so it is in Word's own.
+    expect(page.header).toEqual({ blocks: [IMAGE, { type: "paragraph", runs: [{ text: "1 Example Street" }], spaceAfter: 0, lineHeight: 1 }] });
+    expect(page.footer).toEqual({ left: "example.com", size: 10, color: "#000000" });
   });
 
   it("round-trips a blocks band, even of one plain paragraph", () => {

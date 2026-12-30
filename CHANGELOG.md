@@ -9,11 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **BREAKING: `read()` returns the formatting a .docx takes from its styles.** It used to read only what a
+  paragraph or run states itself, so a document set by its styles came back in this package's own look,
+  with nothing in `unrepresented`. Now the document defaults, the theme's fonts, paragraph, character and
+  table styles, everything they are based on and the levels of a list are resolved, and a value is
+  returned where it differs from what the writer uses unasked. A document this package wrote reads as
+  before, but one written before this release says its old look: `size: 20` on a level 1 heading and
+  `spaceAfter: 8` on list items (see the default look below).
+  What you may see that you did not:
+  - runs, paragraphs, headings, tables and cells with more of the keys they already had (`size`, `font`,
+    `color`, `spaceAfter`, `borders`, `cellPadding`, `shading` and so on), and `defaultFont` and
+    `defaultSize` from the default paragraph style. A file that names no font or size at all is in Times
+    New Roman 10, as Word shows it.
+  - `bold`, `italic`, `underline` or `keepNext` as `false`, where the style this package writes would turn it on.
+    **Consumer action:** test these for being true, not for being there.
+  - a list where a style numbers its paragraphs, a heading where a style is one by name (`heading 1`) or by
+    outline level, a paragraph where the outline level is 9 (body text; it was a heading 6), and a
+    `pageBreak` before a paragraph whose style starts a page.
+  - a header or footer line with the `size` and `color` its style gives it.
+  - more entries in `unrepresented`: `run-style-dropped`, `layout-not-preserved` and `format-approximated`
+    for what the model cannot hold. The README lists it.
+
+  **Consumer action:** none to write a document back; it now looks like the file. If you want your own look
+  on a document you read, drop the formatting keys, `defaultFont` and `defaultSize` before you write it.
+- **BREAKING: `read()` returns a list item's paragraph properties** (`align`, `spaceBefore`, `indentLeft`,
+  `shading` and so on), which were already written. **Consumer action:** none.
+- **BREAKING: `bold`, `italic` and `underline` set to `false` are written**, so they win over the style of a heading,
+  a quote or a link, and over the bold of a header row; so is `keepNext: false` on a heading. They used to
+  do nothing. **Consumer action:** leave the key out where you do not mean it.
 - **BREAKING: a document that does not say how it looks now looks as it does from PHP and Python.** Three
   defaults of this package differed: heading 1 is 18pt (was 20pt), inline code is 10pt (was the size of the
   text around it), and the items of a list stand against each other (were 8pt apart). List items use the
   `ListParagraph` style, so a template's own list style applies to them. The same model must look the same
-  from each package, now that `read()` returns the formatting of a file's styles (below).
+  from each package, now that `read()` returns the formatting of a file's styles.
   **Consumer action:** none if the new look is fine. To keep the old one, set `size: 20` on the runs of a
   level 1 heading, `size` on inline code and `spaceAfter: 8` on list items, or write onto a `template`.
 

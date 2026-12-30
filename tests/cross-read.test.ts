@@ -47,7 +47,9 @@ describe("cross-read: PHP-written docx (frozen fixture)", () => {
     // The reader's run-merge normalization is the suite's semantic
     // normalizer; the PHP canonical has no mergeable adjacent runs, so the
     // read result must deep-equal the fixture exactly.
-    expect(Agent.read(phpDocx())).toEqual(phpCanonical);
+    // The file is from before the writer gave tables cell margins, so its cells have none.
+    const blocks = (phpCanonical as Any).blocks.map((b: Any) => (b.type === "table" ? { ...b, cellPadding: { top: 0, right: 0, bottom: 0, left: 0 } } : b));
+    expect(Agent.read(phpDocx())).toEqual({ ...(phpCanonical as Any), blocks });
   });
 });
 

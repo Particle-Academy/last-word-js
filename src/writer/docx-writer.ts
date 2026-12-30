@@ -467,11 +467,11 @@ export function layoutRows(rows: Any[]): { laid: Slot[][]; colCount: number } {
   return { laid, colCount };
 }
 
-/** Header cells bold their runs — the shape PHP and Python have always used. */
+/** Header cells bold their runs, except one that says `bold: false` — the shape PHP and Python have always used. */
 function boldRuns(blocks: Any[]): Any[] {
   return blocks.map((block: Any) =>
     block && (block.type === "paragraph" || block.type === "heading")
-      ? { ...block, runs: (block.runs ?? []).map((r: Any) => (r && typeof r === "object" ? { ...r, bold: true } : r)) }
+      ? { ...block, runs: (block.runs ?? []).map((r: Any) => (r && typeof r === "object" && r.bold !== false ? { ...r, bold: true } : r)) }
       : block,
   );
 }
@@ -1236,6 +1236,7 @@ export class DocxWriter {
     let inner = "";
     if (style) inner += `<w:pStyle w:val="${Xml.attr(style)}"/>`;
     if (block?.keepNext === true) inner += `<w:keepNext/>`;
+    else if (block?.keepNext === false && style?.startsWith("Heading")) inner += `<w:keepNext w:val="0"/>`;
     if (numPr) inner += numPr;
 
     if (block?.borders && typeof block.borders === "object") {
@@ -1462,8 +1463,12 @@ export class DocxWriter {
       const f = Xml.attr(font);
       rPr += `<w:rFonts w:ascii="${f}" w:hAnsi="${f}" w:cs="${f}"/>`;
     }
+    // `false` is written out: the style of the paragraph or the run may turn it on (a
+    // heading's bold, a quote's italic, a link's underline).
     if (run.bold) rPr += `<w:b/>`;
+    else if (run.bold === false) rPr += `<w:b w:val="0"/>`;
     if (run.italic) rPr += `<w:i/>`;
+    else if (run.italic === false) rPr += `<w:i w:val="0"/>`;
     if (run.smallCaps) rPr += `<w:smallCaps/>`;
     if (run.strike) rPr += `<w:strike/>`;
     const color = hex(run.color);
@@ -1480,6 +1485,7 @@ export class DocxWriter {
     // the default size.
     if (size !== null) rPr += `<w:sz w:val="${size}"/><w:szCs w:val="${size}"/>`;
     if (run.underline) rPr += `<w:u w:val="single"/>`;
+    else if (run.underline === false) rPr += `<w:u w:val="none"/>`;
     // Exact-hex highlight via run shading — w:highlight only takes named
     // colors; the reader maps both back to `highlight`.
     rPr += shadingXml(run.highlight);
@@ -2026,6 +2032,17 @@ export class DocxWriter {
       out += `<Relationship Id="${rel.id}" Type="${rel.type}" Target="${Xml.attr(rel.target)}"${mode}/>`;
     }
     return out + `</Relationships>`;
+  }
+
+  /**
+   * The styles part this writer gives a document of these defaults, without a template: what a
+   * reader compares a file's own styles with, so that what is written unasked is never
+   * surfaced. Holds the footnote style too.
+   */
+  static ownStyles(defaults: Pick<Doc, "defaultFont" | "defaultSize">): string {
+    const writer = new DocxWriter();
+    writer.footnotes = [""];
+    return writer.stylesXml({ ...defaults, blocks: [] });
   }
 
   /**

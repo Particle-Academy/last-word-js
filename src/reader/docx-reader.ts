@@ -27,14 +27,15 @@ import { Shapes } from "../schema/shapes";
 import { innerTwips } from "../writer/shape-xml";
 import { Schema } from "../schema/schema";
 import { HEX, cleanBorders } from "../schema/checks";
-import { append, phpTrim } from "../util";
+import { append, phpRound, phpTrim } from "../util";
 import { columnCount, columnTextTwips, fitColumns, textTwips } from "../schema/columns";
 import { readWithinNesting } from "../schema/nesting";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
-import { EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
+import { DocxWriter, EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, NS_CHARTEX, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
 import { phpInt } from "./structure";
+import { StyleSheet, highlightHex, type ParagraphLook, type RunLook, type TableStyle } from "./style-sheet";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -44,26 +45,6 @@ interface RelInfo {
   target: string;
   external: boolean;
 }
-
-/** Named w:highlight values → hex (reader tolerance for Word-authored files). */
-const HIGHLIGHT_NAMES = new Map(Object.entries({
-  yellow: "#FFFF00",
-  green: "#00FF00",
-  cyan: "#00FFFF",
-  magenta: "#FF00FF",
-  blue: "#0000FF",
-  red: "#FF0000",
-  darkBlue: "#00008B",
-  darkCyan: "#008B8B",
-  darkGreen: "#006400",
-  darkMagenta: "#8B008B",
-  darkRed: "#8B0000",
-  darkYellow: "#808000",
-  darkGray: "#A9A9A9",
-  lightGray: "#D3D3D3",
-  black: "#000000",
-  white: "#FFFFFF",
-}));
 
 const MONO_FONTS = ["consolas", "courier new", "courier", "menlo", "monaco", "source code pro"];
 
@@ -146,9 +127,13 @@ interface Paragraph {
   images: Block[];
   /** It holds a drawing, read or not: with no text, it is not a blank line. */
   drawn: boolean;
+  /** Its style starts a page. */
+  breakBefore: boolean;
   /** Header/footer only: pictures met before any of the paragraph's text. */
   leading: Block[];
   pageBreak: boolean;
+  /** It has no runs and states nothing itself. */
+  blank: boolean;
   /** Its own tracked change. In a default read, only that its mark is deleted, until it is joined to the next. */
   revision: Revision | null;
 }
@@ -179,8 +164,43 @@ interface FlatListItem {
   numId: string;
   ilvl: number;
   runs: Run[];
+  props: Record<string, unknown>;
   revision: ListItem["revision"] | null;
 }
+
+/** What the table style brings to the cell being read. */
+interface CellStyle {
+  /** Names the part of the style in the keys of what is kept. */
+  key: string;
+  p: ParagraphLook;
+  r: RunLook;
+}
+
+const NO_CELL_STYLE: CellStyle = { key: "", p: {}, r: {} };
+
+/** The paragraph being read, as its styles are resolved. */
+interface Place {
+  style: string | null;
+  /** The style the writer gives it. */
+  as: string;
+  /** Its runs are written bold: it is in a header row. */
+  bold: boolean;
+  /** A list item's level, or null. */
+  item: number | null;
+  /** The list item is followed by no other. */
+  last: boolean;
+  /** Its list level's own properties, and whether the list comes from its style. */
+  numbering: ParagraphLook;
+  fromStyle: boolean;
+  /** Contextual spacing closes the space over it, or under it. */
+  afterSame: boolean;
+  beforeSame: boolean;
+}
+
+const NO_PLACE: Place = { style: null, as: "Normal", bold: false, item: null, last: true, numbering: {}, fromStyle: false, afterSame: false, beforeSame: false };
+
+/** Which parts of its style a table turns on. */
+type TableLook = Set<string>;
 
 interface WalkCtx {
   insideQuote?: boolean;
@@ -223,6 +243,35 @@ export class DocxReader {
   private parts: Record<string, Uint8Array> = {};
   private rels = new Map<string, RelInfo>();
   private numOrdered = new Map<string, boolean>();
+  /** Each list's levels, by numId and ilvl: their own paragraph properties. */
+  private levels = new Map<string, Map<string, ParagraphLook>>();
+
+  /** The file's styles; null without a styles part, and then nothing but direct formatting is read. */
+  private sheet: StyleSheet | null = null;
+
+  /** The styles the writer would give this document: a value that comes from the file's is surfaced where it differs. */
+  private own: StyleSheet | null = null;
+
+  /** The document's own default face: text in it is not code, whatever the face. */
+  private defaultFont: string = StyleSheet.FONT;
+
+  /** The style the writer gives a plain paragraph where one is being read. */
+  private plainAs = "Normal";
+
+  /** True for the paragraphs directly in a header row's cell, which the writer makes bold. */
+  private cellBold = false;
+  private cellStyle: CellStyle = NO_CELL_STYLE;
+  private place: Place = NO_PLACE;
+
+  /** Kinds of formatting the paragraph being read loses, each reported once for it. */
+  private paraLost = new Set<UnrepresentedKind>();
+
+  /** The paragraph or table either side of each one in the parts read, past markup that is neither. */
+  private siblings = new WeakMap<XmlNode, { before?: XmlNode; after?: XmlNode }>();
+
+  /** Blocks of an empty paragraph that states nothing itself, whatever its style gives it. */
+  private blanks = new WeakSet<object>();
+
   /** The section's text column in twips: with columns, the narrowest. */
   private contentWidth = 9360;
 
@@ -341,6 +390,8 @@ export class DocxReader {
     const root = docXml ? parseXml(docXml, refuse) : null;
     const body = el(root, "body");
     if (body) this.comments?.index(body); // every range, before any block is read
+    const defaults = this.loadStyles();
+    if (this.sheet !== null) for (const part of [root, this.footnotesRoot]) if (part) this.indexSiblings(part);
 
     // Top-level `page` is the first section, and every later one a break holding what
     // differs from the page before it. Read before any block, so a chart that spans
@@ -391,9 +442,7 @@ export class DocxReader {
     // options are: a Letter portrait page at one-inch margins is what every
     // document written before `page` existed contains.
     if (page !== null) doc.page = page as Any;
-    const defaults = this.readDocDefaults();
-    if (defaults.font !== null) (doc as Any).defaultFont = defaults.font;
-    if (defaults.size !== null) (doc as Any).defaultSize = defaults.size;
+    Object.assign(doc, defaults);
     // Never document text: locations and counts only, like the exchange report.
     const dropped = nested + droppedByFirstSection(sections[0], degraded);
     if (dropped > 0) this.note("/page", "layout-not-preserved", dropped);
@@ -817,10 +866,11 @@ export class DocxReader {
     };
     walk(p);
 
+    this.place = { ...NO_PLACE, style: styleIdOf(p) };
     let slots: Record<string, string>;
     if (segments.length === 1) {
-      const jc = at(el(el(p, "pPr"), "jc"), "val") ?? "";
-      const slot = jc === "center" ? "center" : jc === "right" || jc === "end" ? "right" : "left";
+      const align = this.alignOf(el(p, "pPr"));
+      const slot = align === "center" || align === "right" ? align : "left";
       slots = { [slot]: segments[0] ?? "" };
     } else if (segments.length === 2) {
       slots = { left: segments[0] ?? "", right: segments[1] ?? "" };
@@ -835,6 +885,17 @@ export class DocxReader {
     if (Object.keys(band).length === 0) return null;
 
     const rPr = el(firstRun ?? undefined, "rPr");
+    const look = this.runLook(rPr);
+    if (look !== null) {
+      const { is } = look;
+      const size = is.sz ?? StyleSheet.SIZE;
+      if (size !== 18) band.size = size / 2;
+      if (is.color !== "6B7280") band.color = `#${is.color || "000000"}`;
+      if (is.b || is.i || is.caps || is.smallCaps || (is.u ?? "none") !== "none" || (is.font ?? StyleSheet.FONT) !== this.defaultFont) {
+        this.note(BAND, "run-style-dropped"); // a line of text, a size and a colour: nothing else
+      }
+      return band;
+    }
     const sz = Number(at(el(rPr, "sz"), "val"));
     if (Number.isInteger(sz) && at(el(rPr, "sz"), "val") !== undefined && sz !== 18 && sz > 0) band.size = sz / 2;
     const color = (at(el(rPr, "color"), "val") ?? "").toUpperCase();
@@ -855,6 +916,7 @@ export class DocxReader {
     this.rels = this.loadRels(`${partName.slice(0, slash)}_rels/${partName.slice(slash)}.rels`);
     this.inBand = true;
     this.shapeWhere = BAND;
+    if (this.sheet !== null) this.indexSiblings(root);
     const count = { images: 0, charts: 0 };
     let blocks: Block[];
     try {
@@ -874,20 +936,6 @@ export class DocxReader {
     for (const [kind, count] of [["image", images], ["nested-block", blocks], ["chart", charts]] as const) {
       if (count > 0) this.report({ where: BAND, kind, count });
     }
-  }
-
-  private readDocDefaults(): { font: string | null; size: number | null } {
-    const xml = this.partText("word/styles.xml");
-    if (!xml) return { font: null, size: null };
-    const rPr = el(el(el(parseXml(xml), "docDefaults"), "rPrDefault"), "rPr");
-
-    const ascii = at(el(rPr, "rFonts"), "ascii");
-    const sz = numAttr(el(rPr, "sz"), "val");
-
-    return {
-      font: ascii !== undefined && ascii !== "" && ascii !== "Calibri" ? ascii : null,
-      size: sz !== null && sz !== 22 && sz > 0 ? sz / 2 : null,
-    };
   }
 
   // ── Parts / metadata ─────────────────────────────────────────────────────
@@ -995,6 +1043,7 @@ export class DocxReader {
       const inTextBox = this.inTextBox;
       this.inTextBox = false;
       this.inFootnote = true;
+      const leave = this.enter("FootnoteText");
       try {
         // Without the content-free paragraphs, as PHP reads every container:
         // the writer puts the mark in a paragraph of its own before a note that
@@ -1005,6 +1054,7 @@ export class DocxReader {
         // One a deleted mark joins is where that joining stops, so it stays while the mark does.
         this.footnoteCache.set(id, { blocks: blocks.filter((block, i) => !isEmptyParagraph(block) || (blocks[i - 1] as Any)?.revision?.delete !== undefined), repeat: null });
       } finally {
+        leave();
         this.rels = rels;
         this.inFootnote = false;
         this.inTextBox = inTextBox;
@@ -1033,20 +1083,29 @@ export class DocxReader {
 
   private loadNumbering(): Map<string, boolean> {
     const out = new Map<string, boolean>();
+    this.levels = new Map();
     const xml = this.partText("word/numbering.xml");
     if (!xml) return out;
     const root = parseXml(xml);
     const abstractOrdered = new Map<string, boolean>();
+    const abstractLevels = new Map<string, Map<string, ParagraphLook>>();
     for (const abs of els(root, "abstractNum")) {
       const id = at(abs, "abstractNumId") ?? "";
       const lvl0 = els(abs, "lvl").find((l) => at(l, "ilvl") === "0") ?? el(abs, "lvl");
       const fmt = at(el(lvl0, "numFmt"), "val") ?? "bullet";
       abstractOrdered.set(id, ORDERED_NUM_FMTS.includes(fmt));
+      const levels = new Map<string, ParagraphLook>();
+      for (const lvl of els(abs, "lvl")) {
+        const ilvl = at(lvl, "ilvl") ?? "";
+        if (!levels.has(ilvl)) levels.set(ilvl, StyleSheet.pPr(el(lvl, "pPr")));
+      }
+      abstractLevels.set(id, levels);
     }
     for (const num of els(root, "num")) {
       const numId = at(num, "numId") ?? "";
       const absId = at(el(num, "abstractNumId"), "val") ?? "";
       out.set(numId, abstractOrdered.get(absId) ?? false);
+      this.levels.set(numId, abstractLevels.get(absId) ?? new Map());
     }
     return out;
   }
@@ -1142,7 +1201,7 @@ export class DocxReader {
         // Drop the pad the writer puts BETWEEN adjacent tables — the one that stops Word
         // merging them. Deliberately narrow: only an empty paragraph sandwiched between
         // two tables goes, so a blank line an author wrote still survives the read.
-        if (blocks.length >= 2 && isEmptyParagraph(blocks[blocks.length - 1]) && blocks[blocks.length - 2]!.type === "table") {
+        if (blocks.length >= 2 && this.isBlank(blocks[blocks.length - 1]) && blocks[blocks.length - 2]!.type === "table") {
           blocks.pop();
         }
         blocks.push(this.parseTable(node, { ...ctx, topLevel: false }));
@@ -1160,7 +1219,7 @@ export class DocxReader {
         continue;
       }
 
-      const p = this.parseParagraph(node);
+      const p = this.parseParagraph(node, ctx.insideQuote === true);
       const joined = joining;
       joining = p.revision?.delete !== undefined;
       // A paragraph that only carries a section break is not the author's.
@@ -1178,6 +1237,7 @@ export class DocxReader {
         flushAll();
         append(blocks, p.leading);
       }
+      if (p.breakBefore && (p.numPr !== null || isCode || isQuote)) this.note(this.shapeWhere, "layout-not-preserved"); // nothing breaks inside a list, code or a quote
       if (p.numPr !== null) {
         flushCode();
         flushQuote();
@@ -1186,7 +1246,7 @@ export class DocxReader {
         const marked = Object.keys(mark).length;
         const kept = marked > 0 && (!this.preserving || Revisions.hasText(p)); // an empty item's mark is accepted
         if (!kept) this.revisions.unkept += marked;
-        listBuf.push({ ...p.numPr, runs: p.runs, revision: kept ? mark : null });
+        listBuf.push({ ...p.numPr, runs: p.runs, props: p.props, revision: kept ? mark : null });
         continue;
       }
       // Code: the SDT-less tolerance path — a bare style, or PHP last-word ≤0.1.x output,
@@ -1213,6 +1273,11 @@ export class DocxReader {
       if (joined && this.inBand && p.runs.length === 0 && p.images.length === 0 && !p.bottomBorder && p.revision === null) {
         blocks.push({ type: "paragraph", runs: [], ...p.props } as Block); // where the joining stops
       }
+      if (p.breakBefore) {
+        // A page break block, where the model takes one and there is not one already.
+        if (ctx.topLevel !== true || this.inBand || this.inFootnote || this.inTextBox) this.note(this.shapeWhere, "layout-not-preserved");
+        else if ((blocks[blocks.length - 1]?.type ?? "pageBreak") !== "pageBreak" && (plainText(p.runs) !== "" || p.images.length > 0)) blocks.push({ type: "pageBreak" });
+      }
       if (split) {
         // The paragraph between breaks, each break a block; its pictures and any page break
         // follow, as for a paragraph that does not split.
@@ -1231,7 +1296,7 @@ export class DocxReader {
     }
     // The paragraph the writer closes an empty last section with is not the author's.
     flushAll();
-    if (!sectionEnded && blocks.length === sectionStart + 1 && isEmptyParagraph(blocks[sectionStart])) blocks.pop();
+    if (!sectionEnded && blocks.length === sectionStart + 1 && this.isBlank(blocks[sectionStart])) blocks.pop();
     if (sectionEnded) endSection();
     return blocks;
   }
@@ -1256,7 +1321,9 @@ export class DocxReader {
       return []; // an empty paragraph whose mark is deleted is gone
     } else if (shown || (p.images.length === 0 && (p.runs.length > 0 || !(p.drawn || this.inBand)))) {
       // In a header or footer an empty paragraph is the container's own, as in PHP.
-      blocks.push({ type: "paragraph", runs: p.runs, ...p.props, ...revision } as Block);
+      const block = { type: "paragraph", runs: p.runs, ...p.props, ...revision } as Block;
+      if (p.blank && !kept) this.blanks.add(block);
+      blocks.push(block);
     }
     append(blocks, p.images);
     if (p.pageBreak) blocks.push({ type: "pageBreak" });
@@ -1269,7 +1336,7 @@ export class DocxReader {
    * there is none of them.
    */
   private paragraphPart(p: XmlNode, end: XmlNode, before: boolean): Block[] {
-    const read = this.parseParagraph(this.partAround(p, end, before));
+    const read = this.parseParagraph(this.partAround(p, end, before), false, true);
     if (read.segments !== null) this.note("/blocks", "layout-not-preserved", read.segments.length - 1);
     // A comment's point or a bookmark has no text, and is something all the same.
     if (read.runs.length === 0 && read.images.length === 0 && !read.pageBreak) {
@@ -1347,7 +1414,14 @@ export class DocxReader {
     const tag = lastWordTag(sdt)!;
     const content = el(sdt, "sdtContent");
     if (!content) return [];
-    if (tag === SDT_TAG_QUOTE) return [{ type: "quote", blocks: this.parseBlocks(content, { insideQuote: true }) }];
+    if (tag === SDT_TAG_QUOTE) {
+      const leave = this.enter("Quote", false, this.cellStyle);
+      try {
+        return [{ type: "quote", blocks: this.parseBlocks(content, { insideQuote: true }) }];
+      } finally {
+        leave();
+      }
+    }
     const block: Any = { type: "code" };
     if (tag.length > SDT_TAG_CODE.length + 1) block.language = tag.slice(SDT_TAG_CODE.length + 1);
     let joined = false;
@@ -1378,7 +1452,7 @@ export class DocxReader {
 
   /** A paragraph's own revision; in a read that accepts them, only that its mark is deleted. */
   private paragraphRevision(pPr: XmlNode | undefined): Revision | null {
-    if (this.preserving) return this.revisions.ofParagraph(pPr, paragraphPropsFrom);
+    if (this.preserving) return this.revisions.ofParagraph(pPr, (old) => this.styledParagraph(paragraphPropsFrom(old), old, true));
     if (!markDeleted(pPr)) return null;
     if (!this.inBand && !this.inTextBox) this.marksGone = true; // those two are accepted as they are read
     return ACCEPTED_MARK;
@@ -1485,23 +1559,23 @@ export class DocxReader {
     if (this.options.preserveTrackedChanges === true && !inside) this.revisions.unkept += revisionElements(content);
     this.inTextBox = true;
     this.contentWidth = innerTwips(shape);
+    const leave = this.enter("Normal");
     try {
       // Without the empty paragraphs, as a footnote is read: the writer closes a box with one.
       return Shapes.flatten(Revisions.accepted(this.revisions.aside(false, () => this.parseBlocks(content, {})))).filter((block) => !isEmptyParagraph(block));
     } finally {
+      leave();
       [this.inTextBox, this.contentWidth] = [inside, width];
     }
   }
 
   // ── Paragraphs ───────────────────────────────────────────────────────────
 
-  private parseParagraph(p: XmlNode): Paragraph {
+  /** `plain`: only what is left of a paragraph round something else is wanted, as an ordinary one. */
+  private parseParagraph(p: XmlNode, insideQuote = false, plain = false): Paragraph {
     const pPr = el(p, "pPr");
-    const style = at(el(pPr, "pStyle"), "val") ?? "";
-    const numPr = el(pPr, "numPr");
-    const headingMatch = /^Heading([1-9])$/i.exec(style);
-    const outlineLvl = at(el(pPr, "outlineLvl"), "val");
-    const raw = headingMatch ? Number(headingMatch[1]) : outlineLvl !== undefined ? (parseInt(outlineLvl, 10) || 0) + 1 : null;
+    const { is, level, numPr } = this.enterParagraph(p, insideQuote, plain);
+    const style = styleIdOf(p) ?? "";
 
     // Field markup that does not balance inside the paragraph is not tracked at all: it reads
     // as its text, and says so.
@@ -1519,13 +1593,20 @@ export class DocxReader {
       else segments[segments.length - 1]!.push(run);
       return run as Run;
     });
+    const direct = this.sound(paragraphPropsFrom(pPr));
+    // An empty paragraph where they are dropped stays as empty as it says it is.
+    const props = pieces.length === 0 && (this.inFootnote || this.inTextBox || this.inBand) ? direct : this.sound(this.styledParagraph(direct, pPr));
+    const text = plainText(pieces);
+    if (is.tabs && text.includes("\t")) this.paraLost.add("layout-not-preserved"); // tab stops: Word's own are used
+    if (phpTrim(text) !== "") for (const kind of this.paraLost) this.note(this.shapeWhere, kind);
+    this.paraLost = new Set();
     return {
       style,
-      props: this.sound(paragraphPropsFrom(pPr)),
-      level: raw === null ? null : Math.min(6, Math.max(1, raw)),
-      numPr: numPr
-        ? { numId: at(el(numPr, "numId"), "val") ?? "", ilvl: Math.max(0, Math.min(MAX_LIST_LEVEL, parseInt(at(el(numPr, "ilvl"), "val") ?? "0", 10) || 0)) }
-        : null,
+      props,
+      blank: pieces.length === 0 && Object.keys(direct).length === 0,
+      level,
+      numPr,
+      breakBefore: is.pageBreakBefore ?? false,
       bottomBorder: el(el(pPr, "pBdr"), "bottom") !== undefined,
       codeLanguage: legacyBookmarkLanguage(p),
       runs: mergeRuns(pieces),
@@ -1693,7 +1774,7 @@ export class DocxReader {
   private parseRun(r: XmlNode, link: string | undefined, state: ParagraphState): Piece[] {
     const out: Piece[] = [];
     const deleted = this.preserving && this.revisions.deleted;
-    if (this.preserving) this.revisions.startRun(el(r, "rPr"), runPropsFrom);
+    if (this.preserving) this.revisions.startRun(el(r, "rPr"), (old) => this.styledRun(runPropsFrom(old), old, link));
     const carried = (withFormat = true): Pick<Run, "comments" | "revision"> => ({
       ...this.commentsOf(r),
       ...(this.preserving ? this.revisions.current(withFormat) : {}),
@@ -1826,7 +1907,253 @@ export class DocxReader {
 
   /** A model run from text and its w:r's run properties. */
   private runWith(text: string, r: XmlNode, link: string | undefined): Run {
-    return { text, ...this.sound(runPropsFrom(el(r, "rPr"))), ...(link ? { link } : {}) };
+    const rPr = el(r, "rPr");
+    return { text, ...this.sound(this.styledRun(this.sound(runPropsFrom(rPr)), rPr, link, text)), ...(link ? { link } : {}) };
+  }
+
+  // ── Styles ───────────────────────────────────────────────────────────────
+
+  /**
+   * The file's styles, and the styles the writer would give a document with the same defaults.
+   * Returns those defaults, `defaultFont` and `defaultSize`: what a paragraph with no style of
+   * its own is set in, where that is not what the writer uses unasked.
+   */
+  private loadStyles(): Pick<Doc, "defaultFont" | "defaultSize"> {
+    [this.sheet, this.own, this.defaultFont] = [null, null, StyleSheet.FONT];
+    [this.plainAs, this.cellBold, this.cellStyle, this.place] = ["Normal", false, NO_CELL_STYLE, NO_PLACE];
+    [this.paraLost, this.siblings, this.blanks] = [new Set(), new WeakMap(), new WeakSet()];
+    const xml = this.partText("word/styles.xml");
+    const root = xml ? parseXml(xml) : null;
+    if (root === null) return {};
+    this.sheet = new StyleSheet(root, this.themeFonts());
+    const body = this.sheet.run(null, null);
+    this.defaultFont = body.font ?? StyleSheet.FONT;
+    const size = body.sz ?? StyleSheet.SIZE;
+    const out = {
+      ...(this.defaultFont !== "Calibri" ? { defaultFont: this.defaultFont } : {}),
+      ...(size !== 22 ? { defaultSize: size / 2 } : {}),
+    };
+    this.own = new StyleSheet(parseXml(DocxWriter.ownStyles(out))!);
+    return out;
+  }
+
+  /** The Latin faces of the document's theme, which a style names as "minor" and "major". */
+  private themeFonts(): { minor?: string; major?: string } {
+    const scheme = findFirst(this.relatedPart("theme")?.root, "fontScheme");
+    const face = (which: string): string | undefined => at(el(el(scheme, `${which}Font`), "latin"), "typeface") || undefined;
+    return { minor: face("minor"), major: face("major") };
+  }
+
+  private indexSiblings(root: XmlNode): void {
+    const link = (parent: XmlNode): void => {
+      let before: XmlNode | undefined;
+      for (const node of parent.children) {
+        if (!["p", "tbl", "sdt", "customXml"].includes(node.name)) continue;
+        this.siblings.set(node, { before });
+        if (before !== undefined) this.siblings.get(before)!.after = node;
+        before = node;
+      }
+    };
+    link(root);
+    for (const node of descendants(root)) link(node);
+  }
+
+  /** Into blocks the writer sets as `as` (a footnote, a quote, a cell); the answer leaves them again. */
+  private enter(as: string, bold = false, cell: CellStyle = NO_CELL_STYLE): () => void {
+    const was = [this.plainAs, this.cellBold, this.cellStyle, this.place, this.paraLost] as const;
+    [this.plainAs, this.cellBold, this.cellStyle, this.paraLost] = [as, bold, cell, new Set()];
+    return () => {
+      [this.plainAs, this.cellBold, this.cellStyle, this.place, this.paraLost] = was;
+    };
+  }
+
+  /**
+   * What a paragraph's style makes it -- a heading by its name or its outline level (9 is body
+   * text), a list item by its numbering -- and the style the writer will give it, kept in
+   * `place` while its runs are read.
+   */
+  private enterParagraph(p: XmlNode, insideQuote: boolean, plain: boolean): { is: ParagraphLook; level: number | null; numPr: Paragraph["numPr"] } {
+    const pPr = el(p, "pPr");
+    const style = styleIdOf(p);
+    const direct = StyleSheet.pPr(pPr);
+    const is = this.sheet?.paragraph(style, this.cellStyle.p, direct) ?? direct;
+
+    const heading = /^Heading([1-9])$/i.exec(style ?? "");
+    let level = heading !== null ? Number(heading[1]) : direct.outline === undefined ? (this.sheet?.headingLevel(style) ?? null) : null;
+    if (level === null && is.outline !== undefined && is.outline < 9) level = is.outline + 1;
+    if (level !== null) level = Math.min(level, 6);
+
+    const own = el(pPr, "numPr");
+    const none = direct.numId !== undefined && direct.numId <= 0; // numbering taken off
+    let numPr: Paragraph["numPr"] = own !== undefined && !none
+      ? { numId: at(el(own, "numId"), "val") ?? "", ilvl: Math.max(0, Math.min(MAX_LIST_LEVEL, parseInt(at(el(own, "ilvl"), "val") ?? "0", 10) || 0)) }
+      : null;
+    let fromStyle = false;
+    if (numPr === null && this.sheet !== null && direct.numId === undefined && (is.numId ?? 0) > 0) {
+      if (level !== null) this.paraLost.add("layout-not-preserved"); // a numbered heading: the number is not in the model
+      else if (this.numOrdered.has(String(is.numId)) && !CODE_STYLE.test(style ?? "")) {
+        numPr = { numId: String(is.numId), ilvl: Math.max(0, Math.min(MAX_LIST_LEVEL, is.ilvl ?? 0)) };
+        fromStyle = true;
+      }
+    }
+
+    const quote = QUOTE_STYLE.test(style ?? "") && !insideQuote;
+    const as = plain ? this.plainAs : numPr !== null ? "ListParagraph" : quote ? "Quote" : level !== null ? `Heading${level}` : this.plainAs;
+    const { before, after } = this.siblings.get(p) ?? {};
+    const close = is.contextualSpacing ?? false;
+    this.place = {
+      style,
+      as,
+      bold: this.cellBold && (as === this.plainAs || as === `Heading${level}`),
+      item: numPr?.ilvl ?? null,
+      last: !this.isItem(after),
+      numbering: numPr !== null ? (this.levels.get(numPr.numId)?.get(String(numPr.ilvl)) ?? {}) : {},
+      fromStyle,
+      afterSame: close && this.sameStyle(style, before),
+      beforeSame: close && this.sameStyle(style, after),
+    };
+    return { is, level, numPr };
+  }
+
+  /** Whether a neighbour is a paragraph of the same style. */
+  private sameStyle(style: string | null, other: XmlNode | undefined): boolean {
+    return other?.name === "p" && this.sheet!.paragraphStyle(styleIdOf(other)) === this.sheet!.paragraphStyle(style);
+  }
+
+  /** Whether a neighbour is a list item. */
+  private isItem(other: XmlNode | undefined): boolean {
+    return other?.name === "p" && (this.sheet!.paragraph(styleIdOf(other), {}, StyleSheet.pPr(el(other, "pPr"))).numId ?? 0) > 0;
+  }
+
+  /** The paragraph being read, as its style and its place in a list set it. */
+  private paragraphLook(pPr: XmlNode | undefined): ParagraphLook {
+    const { style, numbering, fromStyle } = this.place;
+    return this.sheet!.paragraph(style, this.cellStyle.p, StyleSheet.pPr(pPr), numbering, fromStyle);
+  }
+
+  /** A paragraph's alignment, its style's when it has none of its own; undefined for left. */
+  private alignOf(pPr: XmlNode | undefined): string | undefined {
+    return alignFrom(this.sheet === null ? at(el(pPr, "jc"), "val") : this.paragraphLook(pPr).jc);
+  }
+
+  /**
+   * A paragraph's own properties, plus what its style gives it where the writer's own style
+   * would not. A value the paragraph states itself is kept as it is, except a space that
+   * contextual spacing closes. `old`: the properties before a change, whose losses are not told.
+   */
+  private styledParagraph(given: Record<string, unknown>, pPr: XmlNode | undefined, old = false): Record<string, unknown> {
+    if (this.sheet === null) return given;
+    const props: Any = { ...given };
+    const { as, item, last, style } = this.place;
+    const is = this.paragraphLook(pPr);
+    const was = this.own!.paragraph(as, {}, {});
+    let approximated = false;
+
+    const align = this.alignOf(pPr);
+    if (align !== undefined) props.align = align;
+
+    // Space either side. Between two paragraphs of a style with contextual spacing there is
+    // none; HTML's automatic spacing is 14pt, and none in a list.
+    const space = { before: is.before ?? 0, after: is.after ?? 0 };
+    for (const [side, key, same] of [["before", "spaceBefore", this.place.afterSame], ["after", "spaceAfter", this.place.beforeSame]] as const) {
+      if (is[`${side}Auto`]) {
+        space[side] = item !== null ? 0 : 280;
+        approximated = true;
+        delete props[key];
+      }
+      if (same) {
+        space[side] = 0;
+        delete props[key];
+      }
+    }
+    if (props.spaceBefore === undefined && space.before !== (was.before ?? 0)) props.spaceBefore = points(space.before);
+    // Items of a style with contextual spacing touch until one of them says otherwise.
+    const touching = was.contextualSpacing === true && item !== null && !last && props.spaceBefore === undefined;
+    if (props.spaceAfter === undefined && space.after !== (touching ? 0 : was.after)) props.spaceAfter = points(space.after);
+
+    if (props.lineHeight === undefined) {
+      let line = is.line ?? 240;
+      const rule = is.lineRule ?? "auto";
+      if (rule !== "auto") {
+        // A height in points: the multiple of the text's own line that comes to it.
+        const single = (this.sheet.run(style, null, this.cellStyle.r, this.cellStyle.key).sz ?? StyleSheet.SIZE) * 12;
+        line = rule === "atLeast" && line <= single ? 240 : phpRound((line * 240) / single);
+        approximated ||= line !== 240;
+      }
+      if (line > 0 && line !== was.line) props.lineHeight = Math.round((line / 240) * 1000) / 1000;
+    }
+
+    const left = item !== null ? 720 * (item + 1) : (was.left ?? 0);
+    if (props.indentLeft === undefined && (is.left ?? 0) !== left && (item === null || is.left !== undefined)) props.indentLeft = points(is.left ?? 0);
+    if (props.indentRight === undefined && (is.right ?? 0) !== (was.right ?? 0)) props.indentRight = points(is.right ?? 0);
+    approximated ||= (is.first ?? 0) !== 0 && (item === null || is.first !== -360);
+
+    const keeps = is.keepNext ?? false;
+    if (keeps !== (was.keepNext ?? false)) props.keepNext = keeps;
+    if (props.shading === undefined && is.shd) props.shading = `#${is.shd}`;
+    const borders: Record<string, unknown> = { ...props.borders };
+    for (const edge of BOX_EDGES) {
+      const border = borders[edge] === undefined ? borderFrom(is[`edge.${edge}`]) : null;
+      if (border !== null && border.style !== "none") borders[edge] = border;
+    }
+    if (Object.keys(borders).length > 0) props.borders = borders;
+
+    if (approximated && !old) this.paraLost.add("layout-not-preserved");
+    return props;
+  }
+
+  /** What a run is set in once its styles are counted, and what of that it says itself; null without a styles part. */
+  private runLook(rPr: XmlNode | undefined): { is: RunLook; direct: RunLook } | null {
+    if (this.sheet === null) return null;
+    const direct = this.sheet.rPr(rPr);
+    return { is: this.sheet.run(this.place.style, at(el(rPr, "rStyle"), "val") ?? null, this.cellStyle.r, this.cellStyle.key, direct), direct };
+  }
+
+  /**
+   * A run's own properties, plus what its styles give it where the writer's own styles would
+   * not. A value the run states itself is kept as it is; a flag is `false` only where the
+   * writer's style would turn it on. Without `text`, nothing it loses is told.
+   */
+  private styledRun(given: Record<string, unknown>, rPr: XmlNode | undefined, link: string | undefined, text = ""): Record<string, unknown> {
+    const look = this.runLook(rPr);
+    if (look === null) return given;
+    const { is, direct } = look;
+    const props: Any = { ...given };
+
+    const font = is.font ?? StyleSheet.FONT;
+    if (props.font !== undefined && props.font !== direct.font) delete props.font; // the theme's face, not the one written beside it
+    if (!props.code && props.font === undefined && font !== this.defaultFont && MONO_FONTS.includes(font.toLowerCase())) props.code = true;
+    const code = props.code === true;
+    const was = this.own!.run(this.place.as, code ? "InlineCode" : link ? "Hyperlink" : null);
+
+    for (const [flag, key] of [["bold", "b"], ["italic", "i"], ["underline", "u"], ["strike", "strike"], ["smallCaps", "smallCaps"]] as const) {
+      const isOn = (from: RunLook): boolean => (key === "u" ? (from.u ?? "none") !== "none" : (from[key] ?? false));
+      // A header cell's text is bold in the file as well, so it says so either way.
+      const forced = flag === "bold" && this.place.bold;
+      if (isOn(is) && (!isOn(was) || forced || props[flag])) props[flag] = true;
+      else if (!isOn(is) && (isOn(was) || forced)) props[flag] = false;
+      else delete props[flag];
+    }
+    if (props.color === undefined && (is.color ?? "") !== (was.color ?? "")) props.color = `#${is.color || "000000"}`;
+    if (props.highlight === undefined && direct.hl === undefined && direct.shd === undefined) {
+      const fill = is.hl || is.shd || "";
+      if (fill !== "" && fill !== (was.shd ?? "")) props.highlight = `#${fill}`;
+    }
+    const size = is.sz ?? StyleSheet.SIZE;
+    if (props.size === undefined && size !== was.sz) props.size = size / 2;
+    if (!code && props.font === undefined && font !== was.font) props.font = font;
+    if (props.letterSpacing === undefined && (is.spacing ?? 0) !== 0) props.letterSpacing = is.spacing! / 20;
+
+    const lost =
+      is.caps || is.vanish || is.dstrike || is.effect || !["none", "single"].includes(is.u ?? "none") ||
+      (is.vertAlign ?? "baseline") !== "baseline" || (is.position ?? 0) !== 0 || (is.w ?? 100) !== 100;
+    if (lost && phpTrim(text) !== "") this.paraLost.add("run-style-dropped");
+    return props;
+  }
+
+  /** A paragraph with no runs and nothing of its own: the adjacent-table pad, or the end of a section. */
+  private isBlank(block: Block | undefined): boolean {
+    return isEmptyParagraph(block) || (block !== undefined && this.blanks.has(block));
   }
 
   // ── Lists ────────────────────────────────────────────────────────────────
@@ -1880,11 +2207,29 @@ export class DocxReader {
     const jc = at(el(tblPr, "jc"), "val");
     if (jc === "center" || jc === "right") table.align = jc;
 
-    const found = bordersFrom(el(tblPr, "tblBorders"), TABLE_EDGES);
+    // What the table's style gives it. A table style is read for what the model holds:
+    // borders, cell margins, and by part of the table (the header row, the first column, the
+    // bands) shading and text. Lines a part draws are not.
+    const style = this.sheet?.table(at(el(tblPr, "tblStyle"), "val")) ?? null;
+    const look = tableLook(el(tblPr, "tblLook"));
+    let approximated = style !== null && style.lines && look.size > 0;
+    let found = bordersFrom(el(tblPr, "tblBorders"), TABLE_EDGES);
+    if (style !== null) {
+      found = {};
+      for (const edge of TABLE_EDGES) {
+        const border = borderFrom(el(el(tblPr, "tblBorders"), edge) ?? style.borders.get(edge));
+        if (border !== null) found[edge] = border;
+      }
+      if (Object.keys(found).length === 0) found = { top: { style: "none" } }; // no lines at all, which the writer has to be told
+    }
     const borders = found && this.sound({ borders: found }).borders;
     if (borders && !isDefaultTableBorders(borders)) table.borders = borders;
 
-    const padding = sidesFrom(el(tblPr, "tblCellMar"));
+    let padding = sidesFrom(el(tblPr, "tblCellMar"));
+    if (style !== null) {
+      const margins = { top: 0, right: 0, bottom: 0, left: 0, ...style.margins, ...StyleSheet.margins(el(tblPr, "tblCellMar")) };
+      padding = Object.fromEntries(Object.entries(margins).map(([side, w]) => [side, points(w)]));
+    }
     if (padding && !isDefaultCellMargins(padding)) table.cellPadding = padding;
 
     // Weights are only surfaced when the grid is NOT what an equal split
@@ -1906,7 +2251,8 @@ export class DocxReader {
       cell: Record<string, unknown> | null;
     }
     const headers: boolean[] = [];
-    const laid: Slot[][] = els(tbl, "tr").map((tr) => {
+    const trs = els(tbl, "tr");
+    const laid: Slot[][] = trs.map((tr, r) => {
       const header = el(el(tr, "trPr"), "tblHeader") !== undefined;
       headers.push(header);
       const slots: Slot[] = [];
@@ -1919,10 +2265,18 @@ export class DocxReader {
 
         let cell: Record<string, unknown> | null = null;
         if (vMerge !== "continue") {
-          cell = { blocks: this.parseBlocks(tc, ctx) };
+          const part = style !== null ? tablePart(style, look, r, trs.length, col, col + span >= Math.max(1, grid.length)) : null;
+          const leave = this.enter("Normal", header, part ?? NO_CELL_STYLE);
+          try {
+            cell = { blocks: this.parseBlocks(tc, ctx) };
+          } finally {
+            leave();
+          }
           const format: Record<string, unknown> = {};
 
-          const fill = at(el(tcPr, "shd"), "fill");
+          const shd = el(tcPr, "shd");
+          const fill = shd !== undefined ? at(shd, "fill") : part?.shd || undefined;
+          approximated ||= header && style !== null && (fill === undefined || fill === "auto"); // the writer makes it grey
           // A header row's grey came FROM `header`, so it is attributable and
           // not surfaced. Any other fill is the author's.
           if (fill !== undefined && fill !== "auto" && !(header && fill.toUpperCase() === HEADER_FILL)) {
@@ -1943,6 +2297,8 @@ export class DocxReader {
       }
       return slots;
     });
+
+    if (approximated) this.note(this.shapeWhere, "format-approximated");
 
     // Pass 2: fold each run of continuations back into the cell that started it.
     // Bottom up, a grid column at a time: how many continuations a cell has under it.
@@ -2565,9 +2921,8 @@ function runPropsFrom(rPr: XmlNode | undefined): Record<string, unknown> {
   if (shdFill && shdFill !== "auto") {
     run.highlight = `#${shdFill.toUpperCase()}`;
   } else {
-    const named = at(el(rPr, "highlight"), "val");
-    const known = named === undefined ? undefined : HIGHLIGHT_NAMES.get(named);
-    if (known !== undefined) run.highlight = known;
+    const known = highlightHex(at(el(rPr, "highlight"), "val"));
+    if (known !== "") run.highlight = `#${known}`;
   }
 
   return run;
@@ -2581,9 +2936,8 @@ function paragraphPropsFrom(pPr: XmlNode | undefined): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (!pPr) return out;
 
-  const jc = at(el(pPr, "jc"), "val");
-  if (jc === "center" || jc === "right") out.align = jc;
-  else if (jc === "both" || jc === "distribute" || jc === "justify") out.align = "justify";
+  const align = alignFrom(at(el(pPr, "jc"), "val"));
+  if (align !== undefined) out.align = align;
 
   const spacing = el(pPr, "spacing");
   const before = numAttr(spacing, "before");
@@ -2591,7 +2945,7 @@ function paragraphPropsFrom(pPr: XmlNode | undefined): Record<string, unknown> {
   const after = numAttr(spacing, "after");
   if (after !== null) out.spaceAfter = points(after);
   const line = numAttr(spacing, "line");
-  if (line !== null && at(spacing, "lineRule") === "auto") {
+  if (line !== null && (at(spacing, "lineRule") ?? "auto") === "auto") {
     out.lineHeight = Math.round((line / 240) * 1000) / 1000;
   }
 
@@ -2609,6 +2963,64 @@ function paragraphPropsFrom(pPr: XmlNode | undefined): Record<string, unknown> {
   const borders = bordersFrom(el(pPr, "pBdr"), BOX_EDGES);
   if (borders) out.borders = borders;
 
+  return out;
+}
+
+/** A `w:jc` value as the model's `align`; undefined for left and anything else. */
+function alignFrom(jc: string | undefined): string | undefined {
+  if (jc === "center" || jc === "right") return jc;
+  if (jc === "end") return "right";
+  return jc === "both" || jc === "distribute" || jc === "justify" ? "justify" : undefined;
+}
+
+function styleIdOf(p: XmlNode): string | null {
+  return at(el(el(p, "pPr"), "pStyle"), "val") ?? null;
+}
+
+/**
+ * Which parts of its style a table turns on, from the attributes or the older bit mask:
+ * `firstRow`, `lastRow`, `firstColumn`, `lastColumn`, `hBand`, `vBand`.
+ */
+function tableLook(node: XmlNode | undefined): TableLook {
+  const out: TableLook = new Set();
+  if (node === undefined) return out;
+  const mask = at(node, "val") ?? "";
+  const bits = /^[0-9A-Fa-f]{1,8}$/.test(mask) ? parseInt(mask, 16) : 0;
+  for (const [name, bit] of [["firstRow", 0x20], ["lastRow", 0x40], ["firstColumn", 0x80], ["lastColumn", 0x100], ["noHBand", 0x200], ["noVBand", 0x400]] as const) {
+    const said = at(node, name);
+    const on = said !== undefined ? toggleOn(said) : (bits & bit) !== 0;
+    if (name === "noHBand" || name === "noVBand") {
+      if (!on) out.add(name === "noHBand" ? "hBand" : "vBand");
+    } else if (on) out.add(name);
+  }
+  return out;
+}
+
+/**
+ * What a table style brings to one cell: the whole table's, then its bands', its columns',
+ * its rows' and its corner's, each over the one before.
+ */
+function tablePart(style: TableStyle, look: TableLook, row: number, rows: number, col: number, lastCol: boolean): CellStyle & { shd: string } {
+  const first = look.has("firstRow") && row === 0;
+  const last = look.has("lastRow") && row === rows - 1;
+  const left = look.has("firstColumn") && col === 0;
+  const right = look.has("lastColumn") && lastCol;
+  const names: string[] = [];
+  if (look.has("vBand") && !left && !right) names.push((col - (look.has("firstColumn") ? 1 : 0)) % 2 === 0 ? "band1Vert" : "band2Vert");
+  if (look.has("hBand") && !first && !last) names.push(Math.floor((row - (look.has("firstRow") ? 1 : 0)) / style.band) % 2 === 0 ? "band1Horz" : "band2Horz");
+  if (right) names.push("lastCol");
+  if (left) names.push("firstCol");
+  if (last) names.push("lastRow");
+  if (first) names.push("firstRow");
+  if (first || last) {
+    if (right) names.push(first ? "neCell" : "seCell");
+    if (left) names.push(first ? "nwCell" : "swCell");
+  }
+  let out = { key: style.id, p: style.p, r: style.r, shd: style.shd ?? "" };
+  for (const name of names) {
+    const part = style.regions.get(name);
+    if (part !== undefined) out = { key: `${out.key}|${name}`, p: { ...out.p, ...part.p }, r: { ...out.r, ...part.r }, shd: part.shd ?? out.shd };
+  }
   return out;
 }
 
@@ -2807,7 +3219,7 @@ function buildTree(flat: FlatListItem[]): ListItem[] {
   const lastAtDepth: (ListItem | undefined)[] = [];
 
   for (const entry of flat) {
-    const item: ListItem = { runs: entry.runs, ...(entry.revision ? { revision: entry.revision } : {}) };
+    const item: ListItem = { runs: entry.runs, ...entry.props, ...(entry.revision ? { revision: entry.revision } : {}) };
     let depth = Math.max(0, entry.ilvl);
 
     // Clamp orphan depths to the nearest existing parent.

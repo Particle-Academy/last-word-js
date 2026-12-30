@@ -125,7 +125,7 @@ describe("formatting the model does not take", () => {
         { "word/styles.xml": `<w:styles xmlns:w="${W}"><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="0"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>` },
       ),
     );
-    expect(doc.blocks[0]).toEqual({ type: "paragraph", runs: [{ text: "x" }] });
+    expect(doc.blocks[0]).toEqual({ type: "paragraph", runs: [{ text: "x" }], spaceAfter: 0 }); // its styles name no space
     expect(doc.unrepresented.map((n: Any) => [n.where, n.kind, n.count])).toEqual([["/page", "layout-not-preserved", 2], ["/blocks", "format-approximated", 12]]);
   });
 

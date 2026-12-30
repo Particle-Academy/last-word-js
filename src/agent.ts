@@ -146,8 +146,9 @@ function withoutDanglingLinks(doc: Doc): Doc {
     if (name !== undefined) return { ...run, link: `#${name}` };
     const at = where === "band" ? "/page" : "/blocks";
     dropped.set(at, (dropped.get(at) ?? 0) + 1);
-    const { link: _link, ...rest } = run;
-    return rest;
+    const { link: _link, underline, color, ...rest } = run;
+    // Said only against the style a link is written in.
+    return { ...rest, ...(underline ? { underline } : {}), ...(color !== undefined && color !== "#000000" ? { color } : {}) };
   }) as Doc;
   if (dropped.size > 0) out.unrepresented = [...(out.unrepresented ?? []), ...[...dropped].map(([where, count]) => ({ where, kind: "link", count }))];
   return out;
