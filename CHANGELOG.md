@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-30
+
 ### Security
 
 - **A small hostile file or text can no longer keep a reader busy.** `trim` was a pattern that
