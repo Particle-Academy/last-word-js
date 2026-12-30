@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Sizes and spacing are settings of the document.** A new optional `styles` object sets the size, the
+  space before and after, the line height and the indent of `title`, `heading1` to `heading6`,
+  `paragraph`, `list`, `quote`, `codeBlock`, `inlineCode` and `footnote`, once for the whole document:
+  `{"styles": {"heading1": {"size": 20}, "paragraph": {"spaceAfter": 6}}}`. The names and the defaults are
+  the same in the PHP, Node and Python packages. A block or run that says otherwise wins, and a
+  document without `styles` is written byte for byte as before. The README has the table.
+  **Consumer action:** none.
+- `Agent.styles(doc)` gives every size and space a document is written with, in the shape of `styles`, and
+  `Agent.styles()` the defaults, for a settings form.
+
 ### Changed
 
 - **BREAKING: `read()` returns the formatting a .docx takes from its styles.** It used to read only what a
@@ -14,9 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with nothing in `unrepresented`. Now the document defaults, the theme's fonts, paragraph, character and
   table styles, everything they are based on and the levels of a list are resolved, and a value is
   returned where it differs from what the writer uses unasked. A document this package wrote reads as
-  before, but one written before this release says its old look: `size: 20` on a level 1 heading and
-  `spaceAfter: 8` on list items (see the default look below).
+  before, but one written before this release says its old look: `heading1` at 20 and `inlineCode`
+  at its old size in `styles`, and `spaceAfter: 8` on list items (see the default look below).
   What you may see that you did not:
+  - `styles` (new, see above) with the size and spacing of the file's own headings, body text, lists, quotes
+    and so on, where they are not the defaults. Blocks carry only what differs from that.
   - runs, paragraphs, headings, tables and cells with more of the keys they already had (`size`, `font`,
     `color`, `spaceAfter`, `borders`, `cellPadding`, `shading` and so on), and `defaultFont` and
     `defaultSize` from the default paragraph style. A file that names no font or size at all is in Times
@@ -31,7 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     for what the model cannot hold. The README lists it.
 
   **Consumer action:** none to write a document back; it now looks like the file. If you want your own look
-  on a document you read, drop the formatting keys, `defaultFont` and `defaultSize` before you write it.
+  on a document you read, drop the formatting keys, `styles`, `defaultFont` and `defaultSize` before you write it.
 - **BREAKING: `read()` returns a list item's paragraph properties** (`align`, `spaceBefore`, `indentLeft`,
   `shading` and so on), which were already written. **Consumer action:** none.
 - **BREAKING: `bold`, `italic` and `underline` set to `false` are written**, so they win over the style of a heading,
@@ -42,8 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text around it), and the items of a list stand against each other (were 8pt apart). List items use the
   `ListParagraph` style, so a template's own list style applies to them. The same model must look the same
   from each package, now that `read()` returns the formatting of a file's styles.
-  **Consumer action:** none if the new look is fine. To keep the old one, set `size: 20` on the runs of a
-  level 1 heading, `size` on inline code and `spaceAfter: 8` on list items, or write onto a `template`.
+  **Consumer action:** none if the new look is fine. To keep the old one, set this on the document:
+  `styles: { heading1: { size: 20 }, list: { spaceAfter: 8 }, inlineCode: { size: 11 } }`. Give `inlineCode` your
+  `defaultSize` if you set one. Inline code used to take the size of the text around it, so code inside a
+  heading or a footnote also needs a `size` on its run.
 
 ## [0.19.2] - 2026-12-30
 

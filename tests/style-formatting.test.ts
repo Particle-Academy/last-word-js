@@ -15,12 +15,13 @@ import { NS, docx, p, run, t } from "./support/docx";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const SF_SHA256 = "e3f4bc353f89981d301072fa4129e98da7dc4983e9625b6e8d625d7d209746ca";
+const SF_SHA256 = "3de11b1f84428d6b8caf3b7b496e46985a3244631a72efe1b5329e079c6e61f4";
 
 const source = readFileSync(new URL("../test/fixtures/style-formatting.json", import.meta.url), "utf8").replaceAll("\r\n", "\n");
 const cases: Any[] = JSON.parse(source).cases;
 const own: Record<string, Any> = {
   "a title that stands on the page only": {
+    styles: { title: { spaceAfter: 8 } },
     blocks: [
       { type: "paragraph", align: "center", runs: [{ text: "Plan", size: 28 }] },
       { type: "paragraph", align: "center", runs: [{ text: "A second one", size: 28 }] },
@@ -76,8 +77,9 @@ describe("formatting that comes from styles", () => {
     );
     const read = Agent.read(bytesOf({ styles, body }), { preserveTrackedChanges: true });
     const block = read.blocks[0] as Any;
-    expect(block.runs[0].revision.format.from).toEqual({ bold: false, color: "#AA0000", size: 25 });
-    expect(block.revision.format.from).toEqual({ spaceBefore: 10, spaceAfter: 0, lineHeight: 1, keepNext: false });
+    expect(block.runs[0].revision.format.from).toEqual({ bold: false, color: "#AA0000" });
+    expect(block.revision.format.from).toEqual({ keepNext: false });
+    expect(read.styles?.heading1).toEqual({ size: 25, spaceBefore: 10, spaceAfter: 0, lineHeight: 1 });
     expect(Agent.validate(read)).toEqual([]);
   });
 

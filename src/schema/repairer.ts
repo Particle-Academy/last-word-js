@@ -8,6 +8,7 @@ import { plural } from "./anchor";
 import { Comments } from "./comments";
 import { Revisions } from "./revisions";
 import { Shapes } from "./shapes";
+import { Styles } from "./styles";
 import { fitNesting } from "./nesting";
 import { chartLabel } from "../helpers/chart";
 
@@ -119,6 +120,11 @@ export class Repairer {
     }
     let out: Any = doc;
     if ("meta" in doc) out = this.repairMeta(doc);
+    if (out.styles !== undefined) {
+      const styles = Styles.repair(out.styles, this.notes);
+      if (styles === null) delete out.styles;
+      else out.styles = styles;
+    }
     out.blocks = this.repairBlocks(out.blocks ?? [], "/blocks");
     out = Comments.repair(out, this.notes);
     out = Revisions.repair(out, this.notes);

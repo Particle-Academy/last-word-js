@@ -46,8 +46,8 @@ export interface DocReplaceOp {
 }
 
 /**
- * Set a top-level property (`title`, `page`, `defaultFont`, `defaultSize`); a
- * null `value` removes it. `blocks` is refused: it changes through list ops.
+ * Set a top-level property (`title`, `page`, `defaultFont`, `defaultSize`, `styles`);
+ * a null `value` removes it. `blocks` is refused: it changes through list ops.
  */
 export interface DocSetOp {
   op: "doc.set";

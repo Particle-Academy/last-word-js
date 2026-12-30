@@ -8,6 +8,7 @@ import { Comments } from "./comments";
 import { Revisions } from "./revisions";
 import { BORDER_STYLES, BOX_EDGES, HEX, TABLE_EDGES, checkBoolean, checkBorders, checkBoxSides, checkEnum, checkHex, checkNumber, err, isNum } from "./checks";
 import { Shapes } from "./shapes";
+import { Styles } from "./styles";
 import { nestingErrors } from "./nesting";
 import { base64Encode } from "../helpers/image-size";
 import { ByText } from "../helpers/by-text";
@@ -262,6 +263,7 @@ export class Validator {
       errors.push(err("/defaultFont", "Doc `defaultFont` must be a font family name."));
     }
     append(errors, checkNumber(doc.defaultSize, "/defaultSize", "Doc `defaultSize`", true));
+    if (doc.styles !== undefined) append(errors, Styles.problems(doc.styles).map(({ at, message }) => err(Styles.pathOf(at), message)));
 
     if (doc.page !== undefined) {
       if (!isPlainObject(doc.page)) {

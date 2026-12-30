@@ -174,6 +174,12 @@ export class StyleSheet {
     return id !== null && this.styles.get(id)?.type === "paragraph" ? id : this.defaultStyle;
   }
 
+  /** The style of a type with this name, whatever its id and its letters' case, else the one with this id; null for neither. */
+  find(type: string, name: string, id: string): string | null {
+    for (const [key, style] of this.styles) if (style.type === type && style.name.toLowerCase() === name) return key;
+    return this.styles.get(id)?.type === type ? id : null;
+  }
+
   /** The heading level a style's name gives it ("heading 1", whatever its id), or null. */
   headingLevel(id: string | null): number | null {
     const match = /^heading ([1-9])$/i.exec(this.styles.get(id ?? "")?.name ?? "");

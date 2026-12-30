@@ -6,6 +6,7 @@
 
 import { Xml } from "../helpers/xml";
 import { Shapes } from "../schema/shapes";
+import { Styles, type StyleKey, type StyleProperty, type StyleValues } from "../schema/styles";
 import { CommentsPart, RAW, type Marked } from "./comments-part";
 import { MoveRanges, REVISION_TAGS, continuesOuter, continuesDeletion, revisionParts, revisionSpan } from "./revision-spans";
 import { Revisions } from "../schema/revisions";
@@ -72,6 +73,42 @@ const REL_BASE = "http://schemas.openxmlformats.org/officeDocument/2006/relation
 const NUM_ID_BULLET = 1;
 const NUM_ID_DECIMAL = 2;
 const MAX_ILVL = 5;
+
+/** How far a list's number or bullet hangs out from its text, in twips. */
+export const LIST_HANGING = 360;
+/** The furthest Word indents, in twips. */
+export const MAX_INDENT = 31680;
+
+/** The style each entry of `styles` stands for. */
+const STYLE_IDS: Record<StyleKey, string> = {
+  title: "Title",
+  heading1: "Heading1",
+  heading2: "Heading2",
+  heading3: "Heading3",
+  heading4: "Heading4",
+  heading5: "Heading5",
+  heading6: "Heading6",
+  paragraph: "Normal",
+  list: "ListParagraph",
+  quote: "Quote",
+  codeBlock: "CodeBlock",
+  inlineCode: "InlineCode",
+  footnote: "FootnoteText",
+};
+
+/** The attributes of a `w:spacing`, by the property each holds. */
+const SPACING = { spaceBefore: "before", spaceAfter: "after", lineHeight: "line" } as const;
+type Spacing = keyof typeof SPACING;
+const SPACINGS = Object.keys(SPACING) as Spacing[];
+
+/** A `w:spacing` with these properties of `styles`, in the file's units; "" for none. */
+function spacingXml(units: Partial<Record<Spacing, number>>): string {
+  let out = "";
+  for (const property of SPACINGS) {
+    if (units[property] !== undefined) out += ` w:${SPACING[property]}="${units[property]}"${property === "lineHeight" ? ` w:lineRule="auto"` : ""}`;
+  }
+  return out === "" ? "" : `<w:spacing${out}/>`;
+}
 
 /** Shaded fill for header cells. Shared with the PHP and Python engines. */
 const HEADER_FILL = "E7E7E7";
@@ -960,6 +997,11 @@ export class DocxWriter {
    */
   constructor(private readonly template?: DocxTemplate) {}
 
+  /** Every size and space the document is written with, what of those its `styles` say, and its default size in half-points. */
+  private look: Record<StyleKey, StyleValues> = Styles.effective({}) as Record<StyleKey, StyleValues>;
+  private given: Partial<Record<StyleKey, StyleValues>> = {};
+  private defaultHalfPoints = 0;
+
   toBytes(doc: Doc): Uint8Array {
     this.rels = [
       { id: "rId1", type: REL_STYLES, target: "styles.xml", external: false },
@@ -983,6 +1025,7 @@ export class DocxWriter {
     this.charts = [];
     this.footnotes = [];
     this.comments = new CommentsPart(doc);
+    this.useStyles(doc);
     this.revisionId = 0;
     this.moveRanges = new MoveRanges(doc);
     this.footnoteRels = [];
@@ -1110,8 +1153,10 @@ export class DocxWriter {
         // that, a section label that needed spacing or alignment had to be a
         // bold paragraph impersonating a heading — and so appeared in no
         // navigation pane and no table of contents.
+        block = this.styledOver(block, `heading${clampLevel(block.level)}` as StyleKey);
         return this.paragraph(this.pPr(block, `Heading${clampLevel(block.level)}`), this.headingRuns(block));
       case "paragraph":
+        block = this.styledOver(block, ctx.paragraphStyle === "Quote" ? "quote" : ctx.paragraphStyle === "FootnoteText" ? "footnote" : "paragraph");
         return this.paragraph(this.pPr(block, ctx.paragraphStyle ?? null), this.renderRuns(block.runs ?? []));
       case "list":
         return this.renderList(block.items ?? [], block.ordered === true, 0);
@@ -1615,7 +1660,8 @@ export class DocxWriter {
     const numId = ordered ? NUM_ID_DECIMAL : NUM_ID_BULLET;
     const ilvl = Math.min(depth, MAX_ILVL);
     let out = "";
-    for (const item of items) {
+    for (const each of items) {
+      const item = this.styledOver(each, "list");
       const numPr = `<w:numPr><w:ilvl w:val="${ilvl}"/><w:numId w:val="${numId}"/></w:numPr>`;
       out += this.paragraph(this.pPr(item, "ListParagraph", numPr), this.renderRuns(item.runs ?? []));
       if (item.children && item.children.length > 0) {
@@ -1731,11 +1777,17 @@ export class DocxWriter {
     const language = typeof block.language === "string" && block.language !== "" ? block.language : null;
     const tag = language ? `${SDT_TAG_CODE}:${language}` : SDT_TAG_CODE;
     const lines = String(block.text ?? "").split("\n");
+    // Onto a template with a code style of its own, `styles` are said here.
+    const asked = this.overTemplate("codeBlock");
+    const size = halfPoints(asked.size);
+    const rPr = size !== null ? `<w:rPr><w:sz w:val="${size}"/><w:szCs w:val="${size}"/></w:rPr>` : "";
+    const apart = (asked.spaceBefore ?? 0) > 0 || (asked.spaceAfter ?? 0) > 0;
+    const pPr = `<w:pPr>${this.pPrInner(asked, "CodeBlock", null)}${apart ? `<w:contextualSpacing/>` : ""}</w:pPr>`;
     let body = "";
     for (const line of lines) {
       const runs =
-        line === "" ? "" : `<w:r><w:t xml:space="preserve">${Xml.text(line)}</w:t></w:r>`;
-      body += this.paragraph(this.pPr(null, "CodeBlock"), runs);
+        line === "" ? "" : `<w:r>${rPr}<w:t xml:space="preserve">${Xml.text(line)}</w:t></w:r>`;
+      body += this.paragraph(pPr, runs);
     }
     return (
       `<w:sdt><w:sdtPr><w:alias w:val="Code"/><w:tag w:val="${Xml.attr(tag)}"/></w:sdtPr>` +
@@ -2039,9 +2091,10 @@ export class DocxWriter {
    * reader compares a file's own styles with, so that what is written unasked is never
    * surfaced. Holds the footnote style too.
    */
-  static ownStyles(defaults: Pick<Doc, "defaultFont" | "defaultSize">): string {
+  static ownStyles(defaults: Pick<Doc, "defaultFont" | "defaultSize" | "styles">): string {
     const writer = new DocxWriter();
     writer.footnotes = [""];
+    writer.useStyles(defaults);
     return writer.stylesXml({ ...defaults, blocks: [] });
   }
 
@@ -2060,7 +2113,7 @@ export class DocxWriter {
    *    the subset we happen to share.
    */
   private stylesXml(doc: Doc): string {
-    const definitions = this.styleDefinitions(doc);
+    const definitions = this.styleDefinitions();
 
     if (this.template?.hasStyles() === true) {
       let missing = "";
@@ -2083,16 +2136,107 @@ export class DocxWriter {
     const font = typeof (doc as Any).defaultFont === "string" && (doc as Any).defaultFont !== ""
       ? Xml.attr((doc as Any).defaultFont)
       : "Calibri";
-    const size = halfPoints((doc as Any).defaultSize) ?? 22;
+    const size = this.defaultHalfPoints;
+    const unasked = spacingXml({ spaceAfter: defaultUnits("spaceAfter"), lineHeight: defaultUnits("lineHeight") });
 
     return (
       `<w:docDefaults><w:rPrDefault><w:rPr>` +
       `<w:rFonts w:ascii="${font}" w:hAnsi="${font}" w:eastAsia="${font}" w:cs="${font}"/>` +
       `<w:sz w:val="${size}"/><w:szCs w:val="${size}"/>` +
       `</w:rPr></w:rPrDefault>` +
-      `<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>` +
+      `<w:pPrDefault><w:pPr>${unasked}</w:pPr></w:pPrDefault>` +
       `</w:docDefaults>`
     );
+  }
+
+  private useStyles(doc: Any): void {
+    this.look = Styles.effective(doc) as Record<StyleKey, StyleValues>;
+    this.given = Styles.given(doc);
+    this.defaultHalfPoints = halfPoints(doc.defaultSize) ?? Styles.units("size", Styles.DEFAULT_SIZE);
+  }
+
+  /** Whether a template's own styles are written. */
+  private ontoStyles(): boolean {
+    return this.template?.hasStyles() === true;
+  }
+
+  private units(style: StyleKey, property: StyleProperty): number {
+    return Styles.units(property, this.look[style][property]!);
+  }
+
+  /**
+   * Whether a style says a value itself: one that is not the paragraph's, which is what it
+   * would take from Normal. Onto a template only what `styles` asks for is added: the
+   * template's Normal is not ours to compare with.
+   */
+  private says(style: StyleKey, property: StyleProperty): boolean {
+    if (this.ontoStyles()) return this.given[style]?.[property] !== undefined;
+    return this.units(style, property) !== this.units("paragraph", property);
+  }
+
+  /** A style's own `w:spacing`: what it always says, and what `says()`. */
+  private styleSpacing(style: StyleKey, always: Spacing[] = []): string {
+    const said = SPACINGS.filter((property) => always.includes(property) || this.says(style, property));
+    return spacingXml(Object.fromEntries(said.map((property) => [property, this.units(style, property)])));
+  }
+
+  /** A style's own `w:ind`; the right side only when it has one. */
+  private styleIndent(style: "quote" | "codeBlock", always: boolean): string {
+    const [left, right] = [this.units(style, "indentLeft"), this.units(style, "indentRight")];
+    const out = (always || left > 0 ? ` w:left="${left}"` : "") + (right > 0 ? ` w:right="${right}"` : "");
+    return out === "" ? "" : `<w:ind${out}/>`;
+  }
+
+  private styleSize(style: StyleKey): string {
+    const size = this.units(style, "size");
+    return `<w:sz w:val="${size}"/><w:szCs w:val="${size}"/>`;
+  }
+
+  /** The size of a list or a quote, which is the document's until it has one of its own. */
+  private ownSize(style: "list" | "quote"): string {
+    const says = this.ontoStyles() ? this.given[style]?.size !== undefined : this.units(style, "size") !== this.defaultHalfPoints;
+    return says ? this.styleSize(style) : "";
+  }
+
+  /**
+   * What `styles` ask of a paragraph set in a style the TEMPLATE defines. The template's
+   * definition is copied as it is, so the paragraph says it itself.
+   */
+  private overTemplate(style: StyleKey): StyleValues {
+    const asked = this.given[style];
+    if (asked === undefined || !this.ontoStyles()) return {};
+    return style === "paragraph" || this.template!.defines(STYLE_IDS[style]) ? asked : {};
+  }
+
+  /** A block or list item with `overTemplate()` under what it says itself, and its runs with the size. */
+  private styledOver(block: Any, style: StyleKey): Any {
+    const { size, ...asked } = this.overTemplate(style);
+    if (style === "list") {
+      delete asked.indentLeft; // the numbering part's, which is never the template's
+      if (!asked.spaceBefore && !asked.spaceAfter) {
+        delete asked.spaceBefore; // items that touch, as they do unasked
+        delete asked.spaceAfter;
+      }
+    }
+    const code = this.overTemplate("inlineCode").size;
+    if (Object.keys(asked).length > 0) {
+      const own = Object.entries(block).filter(([, value]) => value !== undefined && value !== null);
+      block = { ...block, ...asked, ...Object.fromEntries(own) };
+    }
+    if ((size === undefined && code === undefined) || !Array.isArray(block.runs)) return block;
+
+    const fill = (run: Any): Any => {
+      const own = run.code ? code : size;
+      return own === undefined || (run.size !== undefined && run.size !== null) ? run : { ...run, size: own };
+    };
+    const runs = block.runs.map((run: Any) => {
+      if (!isPlainObject(run)) return run;
+      const change = (run as Any).revision;
+      const from = change?.format?.from;
+      const filled = fill(run);
+      return isPlainObject(from) ? { ...filled, revision: { ...change, format: { ...change.format, from: fill(from) } } } : filled;
+    });
+    return { ...block, runs };
   }
 
   /**
@@ -2102,58 +2246,83 @@ export class DocxWriter {
    * one concatenation, so the no-template output is byte-identical — which the
    * determinism suite and the PHP parity suite both check.
    */
-  private styleDefinitions(doc: Doc): Record<string, string> {
-    const headingSizes = [36, 32, 28, 26, 24, 22];
+  private styleDefinitions(): Record<string, string> {
     const styles: Record<string, string> = {};
 
+    // The paragraph's own spacing where it is not the document default's.
+    const own = SPACINGS.filter((property) => this.units("paragraph", property) !== defaultUnits(property));
+    const body = spacingXml(Object.fromEntries(own.map((property) => [property, this.units("paragraph", property)])));
     styles["Normal"] =
-      `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/></w:style>`;
+      `<w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:qFormat/>` +
+      `${body === "" ? "" : `<w:pPr>${body}</w:pPr>`}</w:style>`;
+
+    // Nothing this package writes is set in Title, so the style is there only when it is asked for.
+    const unasked = Styles.effective({}).title as StyleValues;
+    if (Styles.properties("title").some((property) => this.units("title", property) !== Styles.units(property, unasked[property]!))) {
+      styles["Title"] =
+        `<w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/>` +
+        `<w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>` +
+        `<w:pPr>${this.styleSpacing("title", ["spaceAfter"])}</w:pPr>` +
+        `<w:rPr><w:b/>${this.styleSize("title")}</w:rPr></w:style>`;
+    }
 
     for (let level = 1; level <= 6; level++) {
-      const sz = headingSizes[level - 1]!;
+      const style = `heading${level}` as StyleKey;
       styles[`Heading${level}`] =
         `<w:style w:type="paragraph" w:styleId="Heading${level}"><w:name w:val="heading ${level}"/>` +
         `<w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>` +
-        `<w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120"/><w:outlineLvl w:val="${level - 1}"/></w:pPr>` +
-        `<w:rPr><w:b/><w:sz w:val="${sz}"/><w:szCs w:val="${sz}"/></w:rPr></w:style>`;
+        `<w:pPr><w:keepNext/>${this.styleSpacing(style, ["spaceBefore", "spaceAfter"])}<w:outlineLvl w:val="${level - 1}"/></w:pPr>` +
+        `<w:rPr><w:b/>${this.styleSize(style)}</w:rPr></w:style>`;
     }
 
     styles["Quote"] =
       `<w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/>` +
       `<w:basedOn w:val="Normal"/><w:qFormat/>` +
-      `<w:pPr><w:ind w:left="720"/></w:pPr>` +
-      `<w:rPr><w:i/><w:color w:val="595959"/></w:rPr></w:style>`;
+      `<w:pPr>${this.styleSpacing("quote")}${this.styleIndent("quote", true)}</w:pPr>` +
+      `<w:rPr><w:i/><w:color w:val="595959"/>${this.ownSize("quote")}</w:rPr></w:style>`;
+
+    // Every line of a block is a paragraph, so space either side of the block is what
+    // contextual spacing leaves of it.
+    const apart = this.look.codeBlock.spaceBefore! > 0 || this.look.codeBlock.spaceAfter! > 0;
 
     styles["CodeBlock"] =
       `<w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/>` +
       `<w:basedOn w:val="Normal"/>` +
-      `<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/>` +
-      `<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/></w:pPr>` +
+      `<w:pPr>${this.styleSpacing("codeBlock", ["spaceAfter", "lineHeight"])}` +
+      `<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/>` +
+      `${this.styleIndent("codeBlock", false)}${apart ? `<w:contextualSpacing/>` : ""}</w:pPr>` +
       `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>` +
-      `<w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>`;
+      `${this.styleSize("codeBlock")}</w:rPr></w:style>`;
+
+    // Items touch until they are given a space of their own.
+    const touch = this.look.list.spaceBefore === 0 && this.look.list.spaceAfter === 0;
+    const line = this.says("list", "lineHeight") ? { lineHeight: this.units("list", "lineHeight") } : {};
+    const listed = touch ? `${spacingXml(line)}<w:contextualSpacing/>` : this.styleSpacing("list");
+    const listSize = this.ownSize("list");
 
     styles["ListParagraph"] =
       `<w:style w:type="paragraph" w:styleId="ListParagraph"><w:name w:val="List Paragraph"/>` +
-      `<w:basedOn w:val="Normal"/><w:qFormat/><w:pPr><w:contextualSpacing/></w:pPr></w:style>`;
+      `<w:basedOn w:val="Normal"/><w:qFormat/>${listed === "" ? "" : `<w:pPr>${listed}</w:pPr>`}` +
+      `${listSize === "" ? "" : `<w:rPr>${listSize}</w:rPr>`}</w:style>`;
 
     styles["InlineCode"] =
       `<w:style w:type="character" w:styleId="InlineCode"><w:name w:val="Inline Code"/>` +
-      `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="20"/>` +
+      `<w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/><w:sz w:val="${this.units("inlineCode", "size")}"/>` +
       `<w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/></w:rPr></w:style>`;
 
     styles["Hyperlink"] =
       `<w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/>` +
       `<w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style>`;
 
-    // Only with a footnote, so every other document's styles stay byte-identical.
+    // Only with a footnote, or a size or space of its own, so every other document's styles stay byte-identical.
     // Word's own names ("footnote text", "footnote reference"): a template that
     // defines them keeps its own, as for every other style. Shared with PHP.
-    if (this.footnotes.length > 0) {
+    if (this.footnotes.length > 0 || this.given.footnote !== undefined) {
       styles["FootnoteText"] =
         `<w:style w:type="paragraph" w:styleId="FootnoteText">` +
         `<w:name w:val="footnote text"/><w:basedOn w:val="Normal"/><w:uiPriority w:val="99"/><w:unhideWhenUsed/>` +
-        `<w:pPr><w:spacing w:after="0" w:line="240" w:lineRule="auto"/></w:pPr>` +
-        `<w:rPr><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr>` +
+        `<w:pPr>${this.styleSpacing("footnote", ["spaceAfter", "lineHeight"])}</w:pPr>` +
+        `<w:rPr>${this.styleSize("footnote")}</w:rPr>` +
         `</w:style>`;
       styles["FootnoteReference"] =
         `<w:style w:type="character" w:styleId="FootnoteReference">` +
@@ -2187,6 +2356,9 @@ export class DocxWriter {
   }
 
   private numberingXml(): string {
+    // `styles.list.indentLeft` is the first level's; Word goes no further than 22 inches.
+    const step = this.units("list", "indentLeft");
+    const indent = (level: number): string => `<w:ind w:left="${Math.min(MAX_INDENT, step * (level + 1))}" w:hanging="${Math.min(LIST_HANGING, step)}"/>`;
     let out = Xml.declaration() + `<w:numbering xmlns:w="${NS_W}">`;
     // abstractNum 0: bullet, 6 indent levels
     out += `<w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="hybridMultilevel"/>`;
@@ -2194,7 +2366,7 @@ export class DocxWriter {
       out +=
         `<w:lvl w:ilvl="${i}"><w:start w:val="1"/><w:numFmt w:val="bullet"/>` +
         `<w:lvlText w:val="•"/><w:lvlJc w:val="left"/>` +
-        `<w:pPr><w:ind w:left="${720 * (i + 1)}" w:hanging="360"/></w:pPr></w:lvl>`;
+        `<w:pPr>${indent(i)}</w:pPr></w:lvl>`;
     }
     out += `</w:abstractNum>`;
     // abstractNum 1: decimal, 6 indent levels
@@ -2203,7 +2375,7 @@ export class DocxWriter {
       out +=
         `<w:lvl w:ilvl="${i}"><w:start w:val="1"/><w:numFmt w:val="decimal"/>` +
         `<w:lvlText w:val="%${i + 1}."/><w:lvlJc w:val="left"/>` +
-        `<w:pPr><w:ind w:left="${720 * (i + 1)}" w:hanging="360"/></w:pPr></w:lvl>`;
+        `<w:pPr>${indent(i)}</w:pPr></w:lvl>`;
     }
     out += `</w:abstractNum>`;
     out += `<w:num w:numId="${NUM_ID_BULLET}"><w:abstractNumId w:val="0"/></w:num>`;
@@ -2231,6 +2403,11 @@ function endOfElement(xml: string, at: number, name: string): number {
     if (depth === 0) return tag.lastIndex;
   }
   return xml.length;
+}
+
+/** What the document defaults say of a paragraph's spacing, in the file's units. */
+function defaultUnits(property: Spacing): number {
+  return Styles.units(property, Styles.DEFAULTS.paragraph[property]!);
 }
 
 function clampLevel(level: Any): number {

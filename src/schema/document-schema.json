@@ -166,6 +166,416 @@
             "exclusiveMinimum": 0,
             "description": "Size in points every run inherits unless it names its own."
         },
+        "styles": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "The document's own sizes and spacing, set once for each kind of text instead of on every block: {\"heading1\": {\"size\": 20, \"spaceAfter\": 10}, \"paragraph\": {\"spaceAfter\": 6, \"lineHeight\": 1.15}, \"list\": {\"spaceAfter\": 3}}. In points; lineHeight is a multiple. Leave out what you do not want to change. What a block or a run says itself wins over this.",
+            "properties": {
+                "title": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "The Title style. This package never puts the title on the page by itself; the style is there for whoever edits the file.",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "28 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading1": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "18 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading2": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "16 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading3": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "14 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading4": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "13 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading5": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "12 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "heading6": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "11 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "12 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "6 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "paragraph": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Body text, and everything without a style of its own (table cells, header and footer blocks). Its size is the document's defaultSize.",
+                    "properties": {
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "8 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1.079 by default."
+                        }
+                    }
+                },
+                "list": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "List items. They touch, and the space after the last is the paragraph's, until spaceBefore or spaceAfter is more than 0. indentLeft is the first level's; each level below adds as much again.",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "defaultSize by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "The paragraph's by default."
+                        },
+                        "indentLeft": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "36 by default."
+                        }
+                    }
+                },
+                "quote": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Paragraphs in a quote. What is left out is the paragraph's (its size, defaultSize).",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "defaultSize by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "The paragraph's by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "The paragraph's by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "The paragraph's by default."
+                        },
+                        "indentLeft": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "36 by default."
+                        },
+                        "indentRight": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        }
+                    }
+                },
+                "codeBlock": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Code blocks. The space is before and after the block, not each line.",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "10 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1 by default."
+                        },
+                        "indentLeft": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "indentRight": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        }
+                    }
+                },
+                "inlineCode": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "Runs with code: true.",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "10 by default."
+                        }
+                    }
+                },
+                "footnote": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "description": "The text of footnotes.",
+                    "properties": {
+                        "size": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 1638,
+                            "description": "10 by default."
+                        },
+                        "spaceBefore": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "spaceAfter": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 1584,
+                            "description": "0 by default."
+                        },
+                        "lineHeight": {
+                            "type": "number",
+                            "minimum": 0.06,
+                            "maximum": 132,
+                            "description": "1 by default."
+                        }
+                    }
+                }
+            }
+        },
         "comments": {
             "type": "array",
             "maxItems": 10000,

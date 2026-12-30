@@ -27,9 +27,10 @@ import { Schema } from "./schema/schema";
 import { Comments } from "./schema/comments";
 import { Revisions } from "./schema/revisions";
 import { Shapes } from "./schema/shapes";
+import { Styles } from "./schema/styles";
 import { columnCount } from "./schema/columns";
 import { asText, isPlainObject } from "./util";
-import type { Doc, RepairResult, ValidationError, WriteResult } from "./schema/types";
+import type { Doc, DocStylesInForce, RepairResult, ValidationError, WriteResult } from "./schema/types";
 import { readWithinNesting } from "./schema/nesting";
 import { Validator } from "./schema/validator";
 import { DocxWriter } from "./writer/docx-writer";
@@ -377,6 +378,18 @@ export const Agent = {
     return fromMarkdown(markdown);
   },
 
+  /**
+   * Every size and spacing a document is written with, by kind of text: its own `styles` over
+   * the defaults, and without a document the defaults.
+   *
+   * In points; `lineHeight` is a multiple. The answer has the shape of `styles`, so an app can
+   * show it, change a value and set it on the document; set unchanged, it changes nothing. The
+   * size of body text is the document's `defaultSize`.
+   */
+  styles(doc: Any = {}): DocStylesInForce {
+    return Styles.effective(doc);
+  },
+
   /** Plain-text summary of a doc: title, block counts by type, word count. */
   describe(doc: Any): string {
     const title = asText(doc?.title ?? "Untitled");
@@ -398,6 +411,8 @@ export const Agent = {
     if (columns.some((n) => n > 1) || columnBreaks > 0 || continuous > 0) {
       lines.push(`Columns: ${columns.join(", ")} (by stretch); column breaks: ${columnBreaks}; continuous breaks: ${continuous}`);
     }
+    const styled = Styles.describe(doc);
+    if (styled !== null) lines.push(styled);
     lines.push(`Blocks: ${shown.length}`);
     if (shown.length > 0) lines.push(`Kinds: ${kindCounts(shown)}`);
     lines.push(`Words: ${countWords({ ...doc, blocks: shown })}`);

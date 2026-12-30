@@ -10,6 +10,7 @@ export { Validator } from "./schema/validator";
 export { Repairer } from "./schema/repairer";
 export { Schema } from "./schema/schema";
 export { Shapes } from "./schema/shapes";
+export { Styles } from "./schema/styles";
 export { Anchor } from "./schema/anchor";
 export { Comments } from "./schema/comments";
 export { Revisions } from "./schema/revisions";

@@ -11,7 +11,7 @@
 
 import { base64Encode } from "../helpers/image-size";
 import { ByText } from "../helpers/by-text";
-import type { Block, Doc, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
+import type { Block, Doc, DocStyles, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
 import { SourceArchive } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
@@ -24,6 +24,7 @@ import { MOVE_RANGES, RevisionState, countInto, markDeleted, mayHoldRevisions, r
 import { TrackedChangesRefused } from "../exceptions";
 import { Revisions } from "../schema/revisions";
 import { Shapes } from "../schema/shapes";
+import { Styles, type StyleKey, type StyleProperty, type StyleValues } from "../schema/styles";
 import { innerTwips } from "../writer/shape-xml";
 import { Schema } from "../schema/schema";
 import { HEX, cleanBorders } from "../schema/checks";
@@ -31,7 +32,7 @@ import { append, phpRound, phpTrim } from "../util";
 import { columnCount, columnTextTwips, fitColumns, textTwips } from "../schema/columns";
 import { readWithinNesting } from "../schema/nesting";
 import { MEDIA_LIMIT, MEDIA_TOTAL_LIMIT, PART_LIMIT, looksLike } from "../writer/template-section";
-import { DocxWriter, EMU_PER_PX, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
+import { DocxWriter, EMU_PER_PX, LIST_HANGING, MAX_INDENT, SDT_TAG_CODE, SDT_TAG_QUOTE, splitColumns, PAGE_SIZES } from "../writer/docx-writer";
 import { NS_C, NS_CHARTEX, readChart } from "./chart-reader";
 import { DEFAULT_ASPECT } from "../helpers/chart";
 import { phpInt } from "./structure";
@@ -187,7 +188,8 @@ interface Place {
   bold: boolean;
   /** A list item's level, or null. */
   item: number | null;
-  /** The list item is followed by no other. */
+  /** The list item follows no other, or is followed by none. */
+  first: boolean;
   last: boolean;
   /** Its list level's own properties, and whether the list comes from its style. */
   numbering: ParagraphLook;
@@ -197,10 +199,25 @@ interface Place {
   beforeSame: boolean;
 }
 
-const NO_PLACE: Place = { style: null, as: "Normal", bold: false, item: null, last: true, numbering: {}, fromStyle: false, afterSame: false, beforeSame: false };
+const NO_PLACE: Place = { style: null, as: "Normal", bold: false, item: null, first: true, last: true, numbering: {}, fromStyle: false, afterSame: false, beforeSame: false };
 
 /** Which parts of its style a table turns on. */
 type TableLook = Set<string>;
+
+/**
+ * Each entry of `styles`: what kind of style, its name in Word and the id the writer gives it.
+ * The paragraph first, as others follow it.
+ */
+const STYLE_NAMES: [StyleKey, string, string, string][] = [
+  ["paragraph", "paragraph", "normal", "Normal"],
+  ["title", "paragraph", "title", "Title"],
+  ...([1, 2, 3, 4, 5, 6] as const).map((n): [StyleKey, string, string, string] => [`heading${n}`, "paragraph", `heading ${n}`, `Heading${n}`]),
+  ["list", "paragraph", "list paragraph", "ListParagraph"],
+  ["quote", "paragraph", "quote", "Quote"],
+  ["codeBlock", "paragraph", "code block", "CodeBlock"],
+  ["inlineCode", "character", "inline code", "InlineCode"],
+  ["footnote", "paragraph", "footnote text", "FootnoteText"],
+];
 
 interface WalkCtx {
   insideQuote?: boolean;
@@ -245,6 +262,8 @@ export class DocxReader {
   private numOrdered = new Map<string, boolean>();
   /** Each list's levels, by numId and ilvl: their own paragraph properties. */
   private levels = new Map<string, Map<string, ParagraphLook>>();
+  /** How far the writer would indent each level of a list, and hang its number, in twips. */
+  private listStep = { left: 720, hanging: LIST_HANGING };
 
   /** The file's styles; null without a styles part, and then nothing but direct formatting is read. */
   private sheet: StyleSheet | null = null;
@@ -1916,9 +1935,10 @@ export class DocxReader {
   /**
    * The file's styles, and the styles the writer would give a document with the same defaults.
    * Returns those defaults, `defaultFont` and `defaultSize`: what a paragraph with no style of
-   * its own is set in, where that is not what the writer uses unasked.
+   * its own is set in, where that is not what the writer uses unasked; and `styles`, the same
+   * for each style the model has.
    */
-  private loadStyles(): Pick<Doc, "defaultFont" | "defaultSize"> {
+  private loadStyles(): Pick<Doc, "defaultFont" | "defaultSize" | "styles"> {
     [this.sheet, this.own, this.defaultFont] = [null, null, StyleSheet.FONT];
     [this.plainAs, this.cellBold, this.cellStyle, this.place] = ["Normal", false, NO_CELL_STYLE, NO_PLACE];
     [this.paraLost, this.siblings, this.blanks] = [new Set(), new WeakMap(), new WeakSet()];
@@ -1929,12 +1949,71 @@ export class DocxReader {
     const body = this.sheet.run(null, null);
     this.defaultFont = body.font ?? StyleSheet.FONT;
     const size = body.sz ?? StyleSheet.SIZE;
-    const out = {
+    const out: Pick<Doc, "defaultFont" | "defaultSize" | "styles"> = {
       ...(this.defaultFont !== "Calibri" ? { defaultFont: this.defaultFont } : {}),
       ...(size !== 22 ? { defaultSize: size / 2 } : {}),
     };
+    const styles = this.fileStyles(this.sheet, out);
+    if (Object.keys(styles).length > 0) out.styles = styles;
+    const left = Styles.units("indentLeft", Styles.effective(out).list.indentLeft);
+    this.listStep = { left, hanging: Math.min(LIST_HANGING, left) };
     this.own = new StyleSheet(parseXml(DocxWriter.ownStyles(out))!);
     return out;
+  }
+
+  /**
+   * The document's `styles`: the size and spacing of each style the file defines and the model
+   * has, where it is not the default. Said once here, a value is not repeated on the blocks.
+   * One the model does not take (a line of an exact height, a space past Word's own limit) is
+   * left to the blocks to say.
+   */
+  private fileStyles(sheet: StyleSheet, defaults: Pick<Doc, "defaultFont" | "defaultSize">): DocStyles {
+    const out: Partial<Record<StyleKey, StyleValues>> = {};
+    for (const [style, type, name, id] of STYLE_NAMES) {
+      const found = style === "paragraph" ? null : sheet.find(type, name, id);
+      if (found === null && style !== "paragraph") continue;
+      const character = type === "character";
+      const p = character ? {} : sheet.paragraph(found, {}, {});
+      const r = character ? sheet.run(null, found) : sheet.run(found, null);
+      const look: Record<StyleProperty, number | null> = {
+        size: r.sz ?? StyleSheet.SIZE,
+        spaceBefore: p.beforeAuto ? null : (p.before ?? 0),
+        spaceAfter: p.afterAuto ? null : (p.after ?? 0),
+        lineHeight: (p.lineRule ?? "auto") === "auto" ? (p.line ?? 240) : null,
+        indentLeft: p.left ?? 0,
+        indentRight: p.right ?? 0,
+      };
+      if (style === "list") {
+        look.indentLeft = this.fileListStep();
+        if (p.contextualSpacing) look.spaceBefore = look.spaceAfter = 0; // items that touch, as the writer's do
+      }
+      const was = Styles.effective({ ...defaults, styles: out })[style] as StyleValues;
+      const said: StyleValues = {};
+      for (const property of Styles.properties(style)) {
+        const units = look[property];
+        if (units === null || units === Styles.units(property, was[property]!)) continue;
+        const value = property === "size" ? units / 2 : property === "lineHeight" ? lineMultiple(units) : points(units);
+        if (Styles.allowed(property, value)) said[property] = value;
+      }
+      if (Object.keys(said).length > 0) out[style] = said;
+    }
+    // In the order the writer's table has them, whichever was read first.
+    return Object.fromEntries(Styles.keys().flatMap((style) => (out[style] === undefined ? [] : [[style, out[style]]]))) as DocStyles;
+  }
+
+  /** How far each level of the file's lists is indented past the one above it, when they all agree; else null. */
+  private fileListStep(): number | null {
+    let step: number | null = null;
+    for (const levels of this.levels.values()) {
+      for (const [key, p] of levels) {
+        if (!/^[0-5]$/.test(key)) continue;
+        const level = Number(key) + 1;
+        const left = p.left ?? 0;
+        step ??= level === 1 ? left : Math.trunc(left / level);
+        if (left !== Math.min(MAX_INDENT, step * level)) return null;
+      }
+    }
+    return step;
   }
 
   /** The Latin faces of the document's theme, which a style names as "minor" and "major". */
@@ -2006,6 +2085,7 @@ export class DocxReader {
       as,
       bold: this.cellBold && (as === this.plainAs || as === `Heading${level}`),
       item: numPr?.ilvl ?? null,
+      first: !this.isItem(before),
       last: !this.isItem(after),
       numbering: numPr !== null ? (this.levels.get(numPr.numId)?.get(String(numPr.ilvl)) ?? {}) : {},
       fromStyle,
@@ -2044,7 +2124,7 @@ export class DocxReader {
   private styledParagraph(given: Record<string, unknown>, pPr: XmlNode | undefined, old = false): Record<string, unknown> {
     if (this.sheet === null) return given;
     const props: Any = { ...given };
-    const { as, item, last, style } = this.place;
+    const { as, item, first, last, style } = this.place;
     const is = this.paragraphLook(pPr);
     const was = this.own!.paragraph(as, {}, {});
     let approximated = false;
@@ -2066,10 +2146,12 @@ export class DocxReader {
         delete props[key];
       }
     }
-    if (props.spaceBefore === undefined && space.before !== (was.before ?? 0)) props.spaceBefore = points(space.before);
-    // Items of a style with contextual spacing touch until one of them says otherwise.
-    const touching = was.contextualSpacing === true && item !== null && !last && props.spaceBefore === undefined;
-    if (props.spaceAfter === undefined && space.after !== (touching ? 0 : was.after)) props.spaceAfter = points(space.after);
+    // The writer's list items touch, and one that says either space has both.
+    const touch = item !== null && was.contextualSpacing === true && props.spaceBefore === undefined && props.spaceAfter === undefined;
+    if (!touch || space.before !== (first ? (was.before ?? 0) : 0) || space.after !== (last ? was.after : 0)) {
+      if (props.spaceBefore === undefined && space.before !== (was.before ?? 0)) props.spaceBefore = points(space.before);
+      if (props.spaceAfter === undefined && (space.after !== was.after || (touch && props.spaceBefore === undefined))) props.spaceAfter = points(space.after);
+    }
 
     if (props.lineHeight === undefined) {
       let line = is.line ?? 240;
@@ -2080,13 +2162,13 @@ export class DocxReader {
         line = rule === "atLeast" && line <= single ? 240 : phpRound((line * 240) / single);
         approximated ||= line !== 240;
       }
-      if (line > 0 && line !== was.line) props.lineHeight = Math.round((line / 240) * 1000) / 1000;
+      if (line > 0 && line !== was.line) props.lineHeight = lineMultiple(line);
     }
 
-    const left = item !== null ? 720 * (item + 1) : (was.left ?? 0);
+    const left = item !== null ? Math.min(MAX_INDENT, this.listStep.left * (item + 1)) : (was.left ?? 0);
     if (props.indentLeft === undefined && (is.left ?? 0) !== left && (item === null || is.left !== undefined)) props.indentLeft = points(is.left ?? 0);
     if (props.indentRight === undefined && (is.right ?? 0) !== (was.right ?? 0)) props.indentRight = points(is.right ?? 0);
-    approximated ||= (is.first ?? 0) !== 0 && (item === null || is.first !== -360);
+    approximated ||= (is.first ?? 0) !== 0 && (item === null || is.first !== -this.listStep.hanging);
 
     const keeps = is.keepNext ?? false;
     if (keeps !== (was.keepNext ?? false)) props.keepNext = keeps;
@@ -3063,6 +3145,11 @@ function numAttr(node: XmlNode | undefined, name: string): number | null {
 /** Twips → points, kept exact for the halves the writer can emit. */
 function points(twips: number): number {
   return Math.round((twips / 20) * 100) / 100;
+}
+
+/** 240ths of a line → the multiple of it. */
+function lineMultiple(units: number): number {
+  return Math.round((units / 240) * 1000) / 1000;
 }
 
 const BOX_EDGES = ["top", "right", "bottom", "left"] as const;
