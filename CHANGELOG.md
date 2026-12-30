@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-30
+
 ### Fixed
 
 - **What a table cell holds can no longer end its cell or its row in markdown.** Code, a link's address or a table
@@ -18,8 +20,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `%0D` or `%0A`.
   `fromMarkdown()` reads `\|` in a cell as a pipe in code and addresses too, as GFM does; it
   kept the backslash. **Consumer action:** none, unless you compare the markdown of such cells.
-
-## [0.19.2] - 2026-12-30
 
 ### Security
 
