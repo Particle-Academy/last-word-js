@@ -262,6 +262,8 @@ export class DocxReader {
   private numOrdered = new Map<string, boolean>();
   /** Each list's levels, by numId and ilvl: their own paragraph properties. */
   private levels = new Map<string, Map<string, ParagraphLook>>();
+  /** What `styleBorder()` has read. */
+  private styleBorders = new WeakMap<XmlNode, Record<string, unknown> | null>();
   /** How far the writer would indent each level of a list, and hang its number, in twips. */
   private listStep = { left: 720, hanging: LIST_HANGING };
 
@@ -1116,7 +1118,7 @@ export class DocxReader {
       const levels = new Map<string, ParagraphLook>();
       for (const lvl of els(abs, "lvl")) {
         const ilvl = at(lvl, "ilvl") ?? "";
-        if (!levels.has(ilvl)) levels.set(ilvl, StyleSheet.pPr(el(lvl, "pPr")));
+        if (/^[0-5]$/.test(ilvl) && !levels.has(ilvl)) levels.set(ilvl, StyleSheet.pPr(el(lvl, "pPr")));
       }
       abstractLevels.set(id, levels);
     }
@@ -2006,7 +2008,6 @@ export class DocxReader {
     let step: number | null = null;
     for (const levels of this.levels.values()) {
       for (const [key, p] of levels) {
-        if (!/^[0-5]$/.test(key)) continue;
         const level = Number(key) + 1;
         const left = p.left ?? 0;
         step ??= level === 1 ? left : Math.trunc(left / level);
@@ -2175,13 +2176,21 @@ export class DocxReader {
     if (props.shading === undefined && is.shd) props.shading = `#${is.shd}`;
     const borders: Record<string, unknown> = { ...props.borders };
     for (const edge of BOX_EDGES) {
-      const border = borders[edge] === undefined ? borderFrom(is[`edge.${edge}`]) : null;
+      const border = borders[edge] === undefined ? this.styleBorder(is[`edge.${edge}`]) : null;
       if (border !== null && border.style !== "none") borders[edge] = border;
     }
     if (Object.keys(borders).length > 0) props.borders = borders;
 
     if (approximated && !old) this.paraLost.add("layout-not-preserved");
     return props;
+  }
+
+  /** `borderFrom()` for an edge a style draws, which many blocks may have: read once. */
+  private styleBorder(edge: XmlNode | undefined): Record<string, unknown> | null {
+    if (edge === undefined) return null;
+    let border = this.styleBorders.get(edge);
+    if (border === undefined) this.styleBorders.set(edge, (border = borderFrom(edge)));
+    return border && { ...border };
   }
 
   /** What a run is set in once its styles are counted, and what of that it says itself; null without a styles part. */
@@ -2299,7 +2308,8 @@ export class DocxReader {
     if (style !== null) {
       found = {};
       for (const edge of TABLE_EDGES) {
-        const border = borderFrom(el(el(tblPr, "tblBorders"), edge) ?? style.borders.get(edge));
+        const drawn = el(el(tblPr, "tblBorders"), edge);
+        const border = drawn !== undefined ? borderFrom(drawn) : this.styleBorder(style.borders.get(edge));
         if (border !== null) found[edge] = border;
       }
       if (Object.keys(found).length === 0) found = { top: { style: "none" } }; // no lines at all, which the writer has to be told

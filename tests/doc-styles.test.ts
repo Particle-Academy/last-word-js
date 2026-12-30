@@ -64,6 +64,17 @@ describe("styles", () => {
     expect(Object.fromEntries(Object.keys(parts.js).map((name) => [name, sha(written[name] ?? "")]))).toEqual(parts.js);
   });
 
+  it("holds a size to what the file can", () => {
+    const doc: Any = { defaultSize: 1e300, blocks: [{ type: "paragraph", spaceAfter: 1e300, lineHeight: 1e300, runs: [{ text: "x", size: 1e300 }] }] };
+    const parts = unzipSync(Agent.toBytes(doc));
+    const styles = text(parts["word/styles.xml"]);
+    expect(Agent.validate(doc)).toEqual([]);
+    expect(styles).toContain(`<w:sz w:val="2147483647"/><w:szCs w:val="2147483647"/></w:rPr></w:rPrDefault>`);
+    expect(definitions(styles).Quote).not.toContain("w:sz");
+    expect(text(parts["word/document.xml"])).toContain(`<w:sz w:val="2147483647"/>`);
+    expect(text(parts["word/document.xml"])).toContain(`<w:spacing w:after="2147483647" w:line="2147483647" w:lineRule="auto"/>`);
+  });
+
   it.each(named(fixture.cases))("writes them into the definitions, and reads them back: %s", (_name, one) => {
     const bytes = Agent.toBytes(one.doc);
     const parts = unzipSync(bytes);

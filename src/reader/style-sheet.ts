@@ -88,6 +88,10 @@ const MAX_FONT = 255;
 
 const EDGES: Side[] = ["top", "left", "bottom", "right"];
 
+/** The parts of a table a style can set, by `w:tblStylePr` type, and the edges it can draw. */
+const PARTS = ["firstRow", "lastRow", "firstCol", "lastCol", "band1Vert", "band2Vert", "band1Horz", "band2Horz", "neCell", "nwCell", "seCell", "swCell"];
+const TABLE_EDGES = [...EDGES, "insideH", "insideV"] as string[];
+
 /** Run properties a second style layer flips rather than sets (ECMA-376 17.7.3). */
 const TOGGLES = ["b", "i", "strike", "smallCaps", "caps", "vanish"] as const;
 
@@ -138,7 +142,7 @@ export class StyleSheet {
   private baseP: ParagraphLook = {};
   private defaultStyle: string | null = null;
   private defaultTable: string | null = null;
-  private tables = new Map<string, TableStyle>();
+  private tables = new Map<number, TableStyle>();
   private runs = new Map<string, RunLook>();
 
   /** `theme` holds the theme's Latin faces, which a style names as "minor" and "major". */
@@ -167,6 +171,9 @@ export class StyleSheet {
         }
       }
     }
+    // The one string an id is known by, so that looking a linked style up costs no more when the id is long.
+    const ids = new Map([...this.styles.keys()].map((id) => [id, id]));
+    for (const style of this.styles.values()) style.link = style.link === undefined ? undefined : ids.get(style.link);
   }
 
   /** The paragraph style that applies: the one named when it is one, else the default (null: none). */
@@ -215,38 +222,65 @@ export class StyleSheet {
     return { ...out, ...direct };
   }
 
-  /** A table style's layers, the default table style's when the id names none. */
+  /**
+   * A table style's layers, the default table style's when the id names none. Each style is
+   * resolved once, over the kept answer for the one it is based on.
+   */
   table(named: string | undefined): TableStyle {
     const id = named !== undefined && this.styles.get(named)?.type === "table" ? named : (this.defaultTable ?? "");
-    const known = this.tables.get(id);
-    if (known !== undefined) return known;
-    const out: TableStyle = { id: `t${this.tables.size + 1}`, p: {}, r: {}, shd: null, regions: new Map(), borders: new Map(), margins: {}, lines: false, band: 1 };
-    for (const style of this.ancestry(id, "table").reverse()) {
-      const { node, p, r } = this.styles.get(style)!;
-      out.p = { ...out.p, ...p };
-      out.r = { ...out.r, ...r };
-      out.shd = fillOf(el(node, "tcPr")) ?? out.shd;
-      const tblPr = el(node, "tblPr");
-      for (const edge of el(tblPr, "tblBorders")?.children ?? []) {
-        out.borders.set(edge.name === "start" ? "left" : edge.name === "end" ? "right" : edge.name, edge);
+    let out: TableStyle = { id: "t0", p: {}, r: {}, shd: null, regions: new Map(), borders: new Map(), margins: {}, lines: false, band: 1 };
+    const todo: Style[] = [];
+    for (const name of this.ancestry(id, "table", this.tables)) {
+      const style = this.styles.get(name)!;
+      const known = this.tables.get(style.n);
+      if (known !== undefined) {
+        out = known;
+        break;
       }
-      out.margins = { ...out.margins, ...StyleSheet.margins(el(tblPr, "tblCellMar")) };
-      const band = StyleSheet.number(val(tblPr, "tblStyleRowBandSize"));
-      if (band !== null) out.band = Math.max(1, band);
-      for (const part of node.children) {
-        const type = at(part, "type");
-        if (part.name !== "tblStylePr" || type === undefined) continue;
-        const was = out.regions.get(type) ?? { p: {}, r: {}, shd: null };
-        const tcPr = el(part, "tcPr");
-        out.regions.set(type, {
-          p: { ...was.p, ...StyleSheet.pPr(el(part, "pPr")) },
-          r: { ...was.r, ...this.rPr(el(part, "rPr")) },
-          shd: fillOf(tcPr) ?? was.shd,
-        });
-        out.lines ||= el(tcPr, "tcBorders") !== undefined;
-      }
+      todo.push(style);
     }
-    this.tables.set(id, out);
+    for (const style of todo.reverse()) {
+      out = this.tableOver(out, style);
+      this.tables.set(style.n, out);
+    }
+    return out;
+  }
+
+  /**
+   * One table style over what it is based on. Only the parts and edges Word has are kept, so
+   * an answer is no larger for what is under it.
+   */
+  private tableOver(under: TableStyle, { n, node, p, r }: Style): TableStyle {
+    const tblPr = el(node, "tblPr");
+    const band = StyleSheet.number(val(tblPr, "tblStyleRowBandSize"));
+    const out: TableStyle = {
+      id: `t${n}`,
+      p: { ...under.p, ...p },
+      r: { ...under.r, ...r },
+      shd: fillOf(el(node, "tcPr")) ?? under.shd,
+      regions: new Map(under.regions),
+      borders: new Map(under.borders),
+      margins: { ...under.margins, ...StyleSheet.margins(el(tblPr, "tblCellMar")) },
+      lines: under.lines,
+      band: band !== null ? Math.max(1, band) : under.band,
+    };
+    for (const edge of el(tblPr, "tblBorders")?.children ?? []) {
+      const side = edge.name === "start" ? "left" : edge.name === "end" ? "right" : edge.name;
+      if (TABLE_EDGES.includes(side)) out.borders.set(side, edge);
+    }
+    for (const part of node.children) {
+      const type = at(part, "type");
+      if (part.name !== "tblStylePr" || type === undefined) continue;
+      const tcPr = el(part, "tcPr");
+      out.lines ||= el(tcPr, "tcBorders") !== undefined;
+      if (!PARTS.includes(type)) continue;
+      const was = out.regions.get(type) ?? { p: {}, r: {}, shd: null };
+      out.regions.set(type, {
+        p: { ...was.p, ...StyleSheet.pPr(el(part, "pPr")) },
+        r: { ...was.r, ...this.rPr(el(part, "rPr")) },
+        shd: fillOf(tcPr) ?? was.shd,
+      });
+    }
     return out;
   }
 

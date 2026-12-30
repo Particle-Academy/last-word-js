@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { Agent, fromMarkdown } from "../src";
-import { docx, words } from "./support/docx";
+import { NS, docx, words } from "./support/docx";
 import { ascii, cfb, odt, word, zip } from "./support/legacy-files";
 
 /*
@@ -98,5 +98,37 @@ describe("a link around another field", () => {
       type: "paragraph",
       runs: [{ text: "one 2 three", link: "https://a.example/" }, { text: " four" }],
     });
+  });
+});
+
+describe("a document is read in the time its length takes, whatever its styles are", () => {
+  const each = (n: number, f: (i: number) => string): string => Array.from({ length: n }, (_, i) => f(i)).join("");
+  const styled = (styles: string, body: string): Uint8Array =>
+    docx(body, { "word/styles.xml": `<?xml version="1.0" encoding="UTF-8"?><w:styles ${NS}>${styles}</w:styles>` });
+  /** Table styles, each based on the one before, and a table in each; `part` names what a style sets. */
+  const tables = (n: number, part: (i: number) => string, first = ""): Uint8Array =>
+    styled(
+      each(n, (i) => `<w:style w:type="table" w:styleId="S${i}"><w:basedOn w:val="${i > 0 ? `S${i - 1}` : first}"/><w:tblStylePr w:type="${part(i)}"><w:rPr><w:b/></w:rPr></w:tblStylePr></w:style>`),
+      each(n, (i) => `<w:tbl><w:tblPr><w:tblStyle w:val="S${i}"/></w:tblPr><w:tr><w:tc>${words("x")}</w:tc></w:tr></w:tbl>`),
+    );
+  const files: [string, () => Uint8Array][] = [
+    ["table styles on table styles", () => tables(3000, () => "firstRow")],
+    ["a part of the table each", () => tables(2500, (i) => `part${i}`)],
+    ["table styles in a loop", () => tables(1500, () => "firstRow", "S1499")],
+    [
+      "one long colour",
+      () =>
+        styled(
+          `<w:style w:type="paragraph" w:styleId="S"><w:pPr><w:pBdr><w:top w:val="single" w:color="${"k".repeat(800_000)}"/></w:pBdr></w:pPr></w:style>`,
+          `<w:p><w:pPr><w:pStyle w:val="S"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>`.repeat(5000),
+        ),
+    ],
+  ];
+
+  it.each(files)("%s", (_name, bytes) => {
+    const file = bytes();
+    const doc = within(() => Agent.read(file));
+    expect(doc.blocks.length).toBeGreaterThan(0);
+    expect(Agent.validate(doc)).toEqual([]);
   });
 });
