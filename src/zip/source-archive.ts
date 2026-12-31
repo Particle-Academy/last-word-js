@@ -1,7 +1,7 @@
 import { crc32 } from "./crc32";
 import { inflateRaw } from "./inflate";
 import { ArchiveRefused } from "../exceptions";
-import { checkAttributes } from "./tag-limit";
+import { checkTags } from "./tag-limit";
 export interface ArchiveLimits {
   maxArchiveBytes?: number;
   maxEntries?: number;
@@ -10,15 +10,19 @@ export interface ArchiveLimits {
   maxCompressionRatio?: number;
   /** Attributes of one XML element, namespace declarations included. Default 256. */
   maxAttributes?: number;
+  /** The namespace declarations in scope, added up over the elements and attributes of a file. Default 250,000,000. */
+  maxNamespaceLookups?: number;
 }
 export const DEFAULT_ARCHIVE_LIMITS: Readonly<Required<ArchiveLimits>> = Object.freeze({
   maxArchiveBytes: 67108864, maxEntries: 16384, maxPartBytes: 67108864,
   maxExpandedBytes: 268435456, maxCompressionRatio: 1000,
-  maxAttributes: 256,
+  maxAttributes: 256, maxNamespaceLookups: 250000000,
 });
-/** The archive limits among a caller's options. */
-export function archiveOptions(options: { maxAttributes?: number } = {}): ArchiveLimits {
-  return options.maxAttributes === undefined ? {} : { maxAttributes: options.maxAttributes };
+/** The limits on the XML of a package that `read()`, `toBytes()` and `convertTemplate()` take. */
+export type XmlLimits = Pick<ArchiveLimits, "maxAttributes" | "maxNamespaceLookups">;
+/** Those among a caller's options. */
+export function xmlLimits({ maxAttributes, maxNamespaceLookups }: XmlLimits = {}): XmlLimits {
+  return { ...(maxAttributes === undefined ? {} : { maxAttributes }), ...(maxNamespaceLookups === undefined ? {} : { maxNamespaceLookups }) };
 }
 type Part = { name: string; method: number; crc: number; size: number; compressed: number; start: number } & ArchiveEntry;
 
@@ -48,11 +52,13 @@ export class SourceArchive {
     private readonly parts: Map<string, Uint8Array>,
     private readonly records: ArchiveEntry[] = [],
     private readonly archiveComment: Uint8Array = new Uint8Array(),
-    private readonly maxAttributes: number = DEFAULT_ARCHIVE_LIMITS.maxAttributes,
+    private readonly limits: Readonly<Required<ArchiveLimits>> = DEFAULT_ARCHIVE_LIMITS,
   ) {}
 
   /** The parts `read()` has checked. */
   private readonly checked = new Set<string>();
+  /** Their namespace lookups together. */
+  private lookups = 0;
 
   static open(input: Uint8Array, options: ArchiveLimits = {}): SourceArchive {
     for (const [key, value] of Object.entries(options)) {
@@ -75,15 +81,15 @@ export class SourceArchive {
     }
     const entries: ArchiveEntry[] = records.map(({ name, size, crc, local, finish, central, centralLength, flags, method, localExtra }) =>
       ({ name, size, crc, local, finish, central, centralLength, flags, method, localExtra }));
-    return new SourceArchive(bytes, parts, entries, comment, limits.maxAttributes);
+    return new SourceArchive(bytes, parts, entries, comment, limits);
   }
 
   names(): string[] { return [...this.parts.keys()]; }
-  /** A part to be parsed as XML, or null when there is none. Refused when an element of it has more than `maxAttributes`. */
+  /** A part to be parsed as XML, or null when there is none. Refused past `maxAttributes` or `maxNamespaceLookups`. */
   read(name: string): Uint8Array | null {
     const part = this.parts.get(name);
     if (part !== undefined && !this.checked.has(name)) {
-      checkAttributes(part, this.maxAttributes);
+      this.lookups = checkTags(part, this.limits.maxAttributes, this.limits.maxNamespaceLookups, this.lookups);
       this.checked.add(name);
     }
     return this.raw(name);

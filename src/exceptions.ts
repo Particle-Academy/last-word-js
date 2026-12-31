@@ -3,7 +3,7 @@ import type { ValidationError } from "./schema/types";
 /** Archive refusal without document names or content in the message. */
 export class ArchiveRefused extends Error {
   /**
-   * A refusal that names the limit it is over (`maxAttributes`) has it in `limit`, its value
+   * A refusal that names the limit it is over (`maxAttributes`, `maxNamespaceLookups`) has it in `limit`, its value
    * in `max` and what the file needs in `actual`; they are null for every other one.
    */
   constructor(

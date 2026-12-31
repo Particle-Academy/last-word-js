@@ -1,26 +1,31 @@
 import { ArchiveRefused } from "../exceptions";
 
 /**
- * Refuses a part with too many attributes on one element, before it is parsed. This
- * package reads such a part quickly; the parser under the PHP package takes time that
- * grows with the square of their number. One file gets one answer in all of them.
+ * Refuses a part that would keep a parser busy, before it is parsed. This package reads such
+ * a part quickly; the parser under the PHP package does not. One file gets one answer in all
+ * of them. Two things take that parser time out of proportion to a part's length:
+ *
+ * - the attributes of ONE element, each of which is compared with all the others;
+ * - names times namespace declarations: for the name of each element and of each prefixed
+ *   attribute the declarations in scope are looked through. What is limited is that work, the
+ *   declarations in scope added up over the elements and attributes.
  *
  * What counts is what that parser does, on malformed parts too, because it goes on after
- * most errors. So this does not follow the markup from tag to tag, where one thing read
- * differently hides all that comes after. Every `<` is taken by itself: an attribute
- * cannot hold a `<`, so a tag with too many is a long run without one, and what is taken
- * from it is one well-formed attribute after another. Only a tag found that way is looked
- * at in its place, and it is let through when it is certainly text: in a comment, a CDATA
- * section or a processing instruction, with nothing malformed before it.
+ * most errors. The attribute count therefore does not follow the markup from tag to tag,
+ * where one thing read differently hides all that comes after. Every `<` is taken by itself:
+ * an attribute cannot hold a `<`, so a tag with too many is a long run without one, and what
+ * is taken from it is one well-formed attribute after another. Only a tag found that way is
+ * looked at in its place, and it is let through when it is certainly text: in a comment, a
+ * CDATA section or a processing instruction, with nothing malformed before it. The namespace
+ * count does follow the markup, and from the first thing that is not certain takes every
+ * declaration as in scope everywhere.
  *
- * Dark Slide and Last Word carry the same file; the two are meant to stay the same.
- * Mirrors PHP `Archive\TagLimit`.
+ * Dark Slide and Last Word carry the same file; the two are meant to stay the same. Only
+ * `refuse()` belongs to the package. Mirrors PHP `Archive\TagLimit`.
  */
 
 const NAME = /[^ \t\r\n=<>"'/]+/y;
 const ATTRIBUTE = /[ \t\r\n]+[^ \t\r\n=<>"'/]+[ \t\r\n]*=[ \t\r\n]*(?:"[^"<]*"|'[^'<]*')/y;
-const TAG_END = /[ \t\r\n]*\/?[ \t\r\n]*>/y;
-const CLOSING_END = /[ \t\r\n]*>/y;
 const INSTRUCTION = /<\?[A-Za-z_]/y;
 const DECLARATION =
   /^<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:"[0-9.]+"|'[0-9.]+')(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(["'])([A-Za-z0-9._:-]+)\1)?(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(["'])(?:yes|no)\3)?[ \t\r\n]*\?>/;
@@ -35,16 +40,120 @@ const SHORTEST = 5;
 /** The PHP package's parser gives up on a longer comment, CDATA section or instruction, and reads on inside it. */
 const LONGEST_TEXT = 10_000_000;
 
+/** Deeper than the PHP package's parser goes; elements in elements are not followed further. */
+const DEEPEST = 300;
+
+/** A shorter part is not worth a look. */
+const SHORT = 1280;
+
+/** A part whose names times declarations are fewer than this is not followed; that product is its count. */
+const FEW = 100_000;
+
 /**
- * Throws `ArchiveRefused`: `archive_limit` past `max` attributes, `archive_unsupported` for
- * a part that could hold as many in an encoding this cannot read.
+ * The namespace lookups of a file: `lookups`, those of its parts checked before, and this part's.
+ * Throws `ArchiveRefused`: `archive_limit` past `maxAttributes` on one element or `maxLookups`
+ * in the file, `archive_unsupported` for a part in an encoding this cannot read.
  */
-export function checkAttributes(xml: Uint8Array, max: number): void {
-  if (xml.length <= SHORTEST * max) return;
+export function checkTags(xml: Uint8Array, maxAttributes: number, maxLookups: number, lookups = 0): number {
+  if (xml.length <= Math.min(SHORT, SHORTEST * maxAttributes)) return lookups;
   const text = asciiText(xml);
-  if (text === null) throw new ArchiveRefused("archive_unsupported", null, null, null, "a part is in an encoding that these files do not use");
-  const count = attributesPast(text, max);
-  if (count !== null) throw new ArchiveRefused("archive_limit", "maxAttributes", max, count);
+  if (text === null) return refuse();
+  const count = attributesPast(text, maxAttributes);
+  if (count !== null) refuse("maxAttributes", maxAttributes, count);
+  lookups += namespaceLookups(text);
+  return lookups > maxLookups ? refuse("maxNamespaceLookups", maxLookups, lookups) : lookups;
+}
+
+/** One limit exceeded, or without one an encoding this cannot read. */
+function refuse(limit: string | null = null, max = 0, actual = 0): never {
+  throw limit === null
+    ? new ArchiveRefused("archive_unsupported", null, null, null, "a part is in an encoding that these files do not use")
+    : new ArchiveRefused("archive_limit", limit, max, actual);
+}
+
+/**
+ * The namespace declarations in scope, added up over the elements and attributes: at every
+ * `<` that begins no end tag and every `=`, wherever it stands. Never fewer than there are.
+ */
+function namespaceLookups(text: string): number {
+  const declared = occurrences(text, "xmlns", 0);
+  if (declared * names(text, 0, text.length) <= FEW) return declared * names(text, 0, text.length);
+  const around: number[] = []; // the declarations in scope outside each element around this place
+  let lookups = 0;
+  let scope = 0; // and here
+  for (let at = 0; at < text.length; ) {
+    let end: number | null;
+    const next = text[at] === "<" ? (text[at + 1] ?? "") : "";
+    if (next === "" || next === "!" || next === "?") {
+      const following = next === "" ? text.indexOf("<", at + 1) : -1;
+      end = next !== "" ? textEnd(text, at) : following < 0 ? text.length : following;
+      if (end !== null) lookups += scope * names(text, at, end);
+    } else {
+      const tag = tagAt(text, at);
+      end = tag === null || (next === "/" ? around.length === 0 : around.length >= DEEPEST) ? null : tag.end;
+      if (end !== null && next === "/") {
+        scope = around.pop()!;
+      } else if (end !== null) {
+        const inside = scope + tag!.declared;
+        lookups += inside * names(text, at, end);
+        if (!tag!.empty) {
+          around.push(scope);
+          scope = inside;
+        }
+      }
+    }
+    if (end === null) return lookups + (scope + occurrences(text, "xmlns", at)) * names(text, at, text.length);
+    at = end;
+  }
+  return lookups;
+}
+
+function occurrences(text: string, word: string, from: number): number {
+  let count = 0;
+  for (let at = text.indexOf(word, from); at >= 0; at = text.indexOf(word, at + word.length)) count++;
+  return count;
+}
+
+/** At least the elements and attributes that begin between two places. */
+function names(text: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    const c = text.charCodeAt(i);
+    if (c === 0x3d || (c === 0x3c && (i + 1 === to || text.charCodeAt(i + 1) !== 0x2f))) count++;
+  }
+  return count;
+}
+
+const isBlank = (c: number): boolean => c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09;
+/** What ends a name: a blank, the end, or one of `= < > " ' /`. */
+const endsName = (c: number): boolean =>
+  isBlank(c) || c === 0x3d || c === 0x3c || c === 0x3e || c === 0x22 || c === 0x27 || c === 0x2f || Number.isNaN(c);
+
+/** The well-formed tag at `at`: where it ends, how many namespaces it declares, and whether it is an empty element. */
+function tagAt(text: string, at: number): { end: number; declared: number; empty: boolean } | null {
+  const closing = text[at + 1] === "/";
+  let i = at + (closing ? 2 : 1);
+  const name = i;
+  while (!endsName(text.charCodeAt(i))) i++;
+  if (i === name) return null;
+  let declared = 0;
+  for (;;) {
+    const blank = i;
+    while (isBlank(text.charCodeAt(i))) i++;
+    if (closing || i === blank || endsName(text.charCodeAt(i))) break;
+    if (text.startsWith("xmlns", i)) declared++;
+    while (!endsName(text.charCodeAt(i))) i++;
+    while (isBlank(text.charCodeAt(i))) i++;
+    if (text[i++] !== "=") return null;
+    while (isBlank(text.charCodeAt(i))) i++;
+    const quote = text.charCodeAt(i++);
+    if (quote !== 0x22 && quote !== 0x27) return null;
+    for (let c = text.charCodeAt(i); c !== quote; c = text.charCodeAt(++i)) if (c === 0x3c || Number.isNaN(c)) return null;
+    i++;
+  }
+  const empty = !closing && text[i] === "/";
+  if (empty) for (i++; isBlank(text.charCodeAt(i)); ) i++;
+  return text[i] === ">" ? { end: i + 1, declared, empty } : null;
 }
 
 /** Where the match at `at` ends, or -1. */
@@ -89,28 +198,28 @@ function attributesPast(text: string, max: number): number | null {
  */
 function textAround(text: string, at: number, tag: number): number | null {
   for (at = text.indexOf("<", at); at >= 0 && at < tag; at = text.indexOf("<", at)) {
-    const [open, close] = text.startsWith("<!--", at)
-      ? [4, "-->"]
-      : text.startsWith("<![CDATA[", at)
-        ? [9, "]]>"]
-        : past(INSTRUCTION, text, at) >= 0
-          ? [2, "?>"]
-          : [0, ""];
-    if (open > 0) {
-      const end = text.indexOf(close, at + open);
-      if (end < 0 || end - at > LONGEST_TEXT) return null;
-      at = end + close.length;
-      if (at > tag) return at;
-      continue;
-    }
-    const closing = text[at + 1] === "/";
-    if (!closing && "!?".includes(text[at + 1]!)) return null;
-    const name = past(NAME, text, at + (closing ? 2 : 1));
-    if (name < 0) return null;
-    at = closing ? past(CLOSING_END, text, name) : past(TAG_END, text, attributes(text, name)[1]);
-    if (at < 0) return null;
+    const end = textEnd(text, at);
+    if (end !== null && end > tag) return end;
+    const past = end ?? tagAt(text, at)?.end;
+    if (past === undefined) return null;
+    at = past;
   }
   return null;
+}
+
+/** Where the comment, CDATA section or instruction that begins at `at` ends; null when none does, or when that is not certain. */
+function textEnd(text: string, at: number): number | null {
+  if (text[at + 1] !== "!" && text[at + 1] !== "?") return null;
+  const [open, close] = text.startsWith("<!--", at)
+    ? [4, "-->"]
+    : text.startsWith("<![CDATA[", at)
+      ? [9, "]]>"]
+      : past(INSTRUCTION, text, at) >= 0
+        ? [2, "?>"]
+        : [0, ""];
+  if (open === 0) return null;
+  const end = text.indexOf(close, at + open);
+  return end < 0 || end - at > LONGEST_TEXT ? null : end + close.length;
 }
 
 /** The part with its markup in ASCII, or null when a parser may read it as something else than is seen here. */

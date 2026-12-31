@@ -540,9 +540,11 @@ const doc = {
   once. A picture shown many times is stored in the file once.
 - **Archive limits:** oversize, unsafe or unsupported archives throw the
   exported `ArchiveRefused` with a constant `reason`. So does a file with more
-  than 256 attributes on one XML element; for a file you trust, raise that:
-  `Agent.read(bytes, { maxAttributes: 1000 })`. `toBytes()` and
-  `convertTemplate(bytes, null, { ... })` take it too.
+  than 256 attributes on one XML element, or 250 million namespace lookups
+  (declarations in scope, added up over its elements and attributes); for a file
+  you trust, raise the one `limit` names: `Agent.read(bytes, { maxAttributes: 1000 })`
+  or `{ maxNamespaceLookups: 1_000_000_000 }`. `toBytes()` and
+  `convertTemplate(bytes, null, { ... })` take them too.
 
 ## When you build with this kit
 

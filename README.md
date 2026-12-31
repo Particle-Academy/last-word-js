@@ -11,10 +11,15 @@ Sister to [`holy-sheet`](https://github.com/Particle-Academy/holy-sheet-js)
 (pptx).
 
 DOCX, ODT and template archives enforce 64 MiB input/part, 256 MiB expanded data,
-16,384 members, 1000:1 expansion and 256 attributes on one XML element. Invalid,
-duplicate, unsafe or unsupported entries raise the exported `ArchiveRefused` with a
-constant `reason`. The option `maxAttributes` of `read()`, `toBytes()` and
-`convertTemplate()` raises the last of them. Templates
+16,384 members, 1000:1 expansion, 256 attributes on one XML element and 250 million
+namespace lookups (the namespace declarations in scope, added up over the elements
+and attributes of a file; files from Office and LibreOffice take a few for each byte
+of XML at most). Invalid, duplicate, unsafe or unsupported entries raise the exported
+`ArchiveRefused` with a constant `reason`. The options `maxAttributes` and
+`maxNamespaceLookups` of `read()`, `toBytes()` and `convertTemplate()` raise the last
+two for a file you trust. A function that takes a document, such as `toMarkdown()`,
+takes the one you read that way; in place of the command `template:convert`, call
+`convertTemplate()`. Templates
 retain it as `TemplateException.reason`; Node template file input is bounded
 to 64 MiB too. Advanced callers can pass `ArchiveLimits` to `unzipSync()`.
 These archive checks do not promise support for every document XML construct.
@@ -214,7 +219,7 @@ line as `{ blocks: [...] }`, and a one-line one as its three slots.
 - `toBytes(doc, { template, templateParts?, templateFirstPageOnly? })` → render onto a house template:
   its styles and theme, and its headers, footers and page when asked for
 - `write(doc, path)` → `{path, bytes, blocks}` (Node only)
-- `read(bytes, { refuseTrackedChanges?, preserveTrackedChanges?, maxRepeatedBytes?, maxAttributes? })` / `fromBytes(...)` → `Doc` (universal; reads `.docx`,
+- `read(bytes, { refuseTrackedChanges?, preserveTrackedChanges?, maxRepeatedBytes?, maxAttributes?, maxNamespaceLookups? })` / `fromBytes(...)` → `Doc` (universal; reads `.docx`,
   legacy `.doc`, `.odt` and `.rtf`, decided from the bytes; tolerates
   Word-authored files — outlineLvl headings, named highlights, footnotes (any
   ids; Word's own separators skipped), unknown constructs degrade to

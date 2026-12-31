@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Agent.read(bytes, { maxAttributes: 1000 })`. `fromBytes()`, `toBytes()` (for a template) and
   `convertTemplate()`, in a new last argument, take it too. A template over it throws `TemplateException`,
   as for the other limits.
+- **BREAKING: a file with more than 250 million namespace lookups is refused** the same way, with the limit
+  `maxNamespaceLookups`: the declarations in scope, added up over the elements and attributes of the file.
+  Files from Office, LibreOffice and this package are far below it.
+  **Consumer action:** none. If a file you trust is refused, raise the limit:
+  `Agent.read(bytes, { maxNamespaceLookups: 1_000_000_000 })`, wherever `maxAttributes` goes.
 
 ### Changed
 

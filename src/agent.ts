@@ -37,6 +37,7 @@ import { DocxWriter } from "./writer/docx-writer";
 import { allRuns, foldCase, mapRuns } from "./schema/run-walk";
 import { NamedImages, type ImageOptions } from "./writer/named-images";
 import { convert as convertOfficeTemplate, type SourceKind } from "./zip/office-template";
+import { xmlLimits, type XmlLimits } from "./zip/source-archive";
 
 /** This package's own version, pinned to package.json by `version.test.ts`. */
 export const VERSION = "0.19.2";
@@ -70,13 +71,14 @@ function assertValid(doc: Any, validator: Validator = new Validator()): void {
  *   The template's body text is never taken.
  * - `templateFirstPageOnly`: the letterhead on page 1 only. The header and footer taken
  *   become Word's first-page ones, and later pages show the document's own.
- * - `maxAttributes`: how many attributes one XML element of `template` may have, 256 by default.
+ * - `maxAttributes`, `maxNamespaceLookups`: limits on the XML of `template`, as for `read()`.
  */
 export type WriteOptions = {
   template?: Uint8Array | string;
   templateParts?: readonly TemplatePartName[];
   templateFirstPageOnly?: boolean;
   maxAttributes?: number;
+  maxNamespaceLookups?: number;
 } & ImageOptions;
 
 /** A validator that knows the names of the images the host registered (CC-fancy-0039). */
@@ -124,7 +126,7 @@ function templateFrom(options?: WriteOptions): DocxTemplate | undefined {
 
   const firstPageOnly = options?.templateFirstPageOnly ?? false;
   if (typeof firstPageOnly !== "boolean") throw new TemplateException("templateFirstPageOnly must be true or false.");
-  return DocxTemplate.open(template, options?.templateParts ?? undefined, firstPageOnly, attributeLimit(options));
+  return DocxTemplate.open(template, options?.templateParts ?? undefined, firstPageOnly, checkedXmlLimits(options));
 }
 
 /**
@@ -158,7 +160,7 @@ function withoutDanglingLinks(doc: Doc): Doc {
 }
 
 /**
- * Read options, all about a .docx, but for `maxAttributes`. Without the first two the read accepts every tracked
+ * Read options, all about a .docx, but for the last two. Without the first two the read accepts every tracked
  * change, and says so in `trackedChanges`.
  *
  * - `refuseTrackedChanges`: throw `TrackedChangesRefused` when the file holds any.
@@ -170,12 +172,15 @@ function withoutDanglingLinks(doc: Doc): Doc {
  *   free; a repeat past the budget is left out and counted in `unrepresented`.
  * - `maxAttributes`: how many attributes one XML element may have, in an .odt as well. 256
  *   by default; a file with more is refused with `ArchiveRefused`, whose `limit` says so.
+ * - `maxNamespaceLookups`: the namespace declarations in scope, added up over the elements and
+ *   attributes of a file, an .odt as well. 250,000,000 by default; refused the same way.
  */
 export interface ReadOptions {
   refuseTrackedChanges?: boolean;
   preserveTrackedChanges?: boolean;
   maxRepeatedBytes?: number;
   maxAttributes?: number;
+  maxNamespaceLookups?: number;
 }
 
 /** The options checked: a string or number where a boolean goes must not quietly read as one or the other. */
@@ -187,14 +192,16 @@ function readOptions(options: ReadOptions = {}): ReadOptions {
     throw new TypeError("The read options refuseTrackedChanges and preserveTrackedChanges cannot both be true: one refuses revisions, the other keeps them.");
   }
   if (!Number.isInteger(maxRepeatedBytes) || maxRepeatedBytes <= 0) throw new TypeError("The read option maxRepeatedBytes must be a whole number above 0.");
-  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes, ...attributeLimit(options) };
+  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes, ...checkedXmlLimits(options) };
 }
 
-/** The `maxAttributes` option, checked: the most attributes one XML element of a package may have. */
-function attributeLimit({ maxAttributes }: { maxAttributes?: number } = {}): { maxAttributes?: number } {
-  if (maxAttributes === undefined) return {};
-  if (!Number.isSafeInteger(maxAttributes) || maxAttributes < 1) throw new TypeError("The option maxAttributes must be a whole number, 1 or more.");
-  return { maxAttributes };
+/** The options that limit the XML of a package, checked. */
+function checkedXmlLimits(options?: XmlLimits): XmlLimits {
+  const limits = xmlLimits(options);
+  for (const [name, value] of Object.entries(limits)) {
+    if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`The option ${name} must be a whole number, 1 or more.`);
+  }
+  return limits;
 }
 
 /** The document a supported file holds, read by the reader its content calls for. */
@@ -360,9 +367,9 @@ export const Agent = {
    *
    * Macro-enabled packages (.dotm, .docm) are refused, never converted. Throws
    * `OfficeTemplateRefused`, `ArchiveRefused`, or `UnsupportedFormatException`
-   * for anything that is not a Word or ODF text package. `options.maxAttributes`: see `ReadOptions`.
+   * for anything that is not a Word or ODF text package. `options`: see `ReadOptions`.
    */
-  convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: { maxAttributes?: number }): Uint8Array {
+  convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: XmlLimits): Uint8Array {
     const bytes = toU8(input);
     const format = detectFormat(bytes);
     if (format !== Format.DOCX && format !== Format.ODT) {
@@ -372,7 +379,7 @@ export const Agent = {
           + (format === Format.UNKNOWN ? "; these bytes are neither." : `; this is a .${format} file.`),
       );
     }
-    return convertOfficeTemplate(bytes, to, attributeLimit(options));
+    return convertOfficeTemplate(bytes, to, checkedXmlLimits(options));
   },
 
   /** Alias for {@see read}. */
@@ -569,7 +576,7 @@ export const Agent = {
 };
 
 /** {@link Agent.convertTemplate} as a plain function. */
-export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: { maxAttributes?: number }): Uint8Array {
+export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: XmlLimits): Uint8Array {
   return Agent.convertTemplate(input, to, options);
 }
 
