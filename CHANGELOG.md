@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- The shared guide clarifies input handling at the host boundary. Continue
+  passing bytes for uploaded contents; this package's typed readers keep their
+  existing behavior, with no new source option or runtime change.
+
 ## [0.20.0] - 2026-12-30
 
 ### Added
