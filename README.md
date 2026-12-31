@@ -1,5 +1,16 @@
 # @particle-academy/last-word
 
+Before XML trees are built, reads count structure and style metadata across the
+unique parts read. Defaults: `maxStructureElements` 500,000 (outside style
+metadata), `maxStyles` 5,000 (styles, numbering, fonts and themes), and
+`maxTotalAttributes` 250,000 (including namespace declarations). These positive
+integer options work with reads, template write options and conversions. Raise
+them only for trusted documents. Refusals use `ArchiveRefused`, reason
+`archive_limit`, with `limit`, `max` and `actual`. Counts are conservative for
+uncertain malformed markup. Cached parts are counted once; each read starts a
+new budget. The existing repeated-output budget remains separate.
+
+
 [![Fancified](art/fancified.svg)](https://particle.academy)
 
 Zero-dependency, **isomorphic** (browser + Node) `.docx` writer + reader for

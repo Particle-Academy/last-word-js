@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Readers now bound XML structure, style metadata and total attributes before
+  building trees. Unusually large documents may be refused with the existing
+  `ArchiveRefused` limit error. Defaults are 500,000 structure elements, 5,000
+  style elements and 250,000 attributes across the parts read.
+  **Consumer action:** upgrade if you accept documents from other people. For
+  trusted documents, raise the named `maxStructureElements`, `maxStyles` or
+  `maxTotalAttributes` option for that read.
+
 ### Changed
 
 - Docs: how to read contents that somebody sent. The readers take contents only, so there is nothing to do.

@@ -79,6 +79,9 @@ export type WriteOptions = {
   templateFirstPageOnly?: boolean;
   maxAttributes?: number;
   maxNamespaceLookups?: number;
+  maxStructureElements?: number;
+  maxStyles?: number;
+  maxTotalAttributes?: number;
 } & ImageOptions;
 
 /** A validator that knows the names of the images the host registered (CC-fancy-0039). */
@@ -181,6 +184,9 @@ export interface ReadOptions {
   maxRepeatedBytes?: number;
   maxAttributes?: number;
   maxNamespaceLookups?: number;
+  maxStructureElements?: number;
+  maxStyles?: number;
+  maxTotalAttributes?: number;
 }
 
 /** The options checked: a string or number where a boolean goes must not quietly read as one or the other. */
