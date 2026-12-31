@@ -17,7 +17,7 @@ export interface ArchiveLimits {
   maxStructureElements?: number;
   /** Style, numbering, font and theme elements. Default 100,000. */
   maxStyles?: number;
-  /** Attributes across unique XML parts, namespaces included. Default 3,000,000. */
+  /** Attributes across unique XML parts, namespaces included. Default 2,500,000. */
   maxTotalAttributes?: number;
   /** Model-bearing XML elements (paragraphs, runs, cells and ODF equivalents). Default 400,000. */
   maxModelElements?: number;

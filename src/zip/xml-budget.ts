@@ -4,7 +4,7 @@ import type { ArchiveLimits } from "./source-archive";
 const MODEL_ELEMENTS = new Set(["p", "r", "tc"]);
 const ODF_MODEL_ELEMENTS = new Set(["h", "span", "table-cell", "a"]);
 const NAME_END = delimiters(" \t\r\n/<>\"'");
-const CLOSE_END = delimiters(" \t\r\n>");
+const CLOSE_END = delimiters(" \t\r\n><");
 const ATTRIBUTE_END = delimiters(" \t\r\n=/<>'\"");
 const RAW_END = delimiters(" \t\r\n<>");
 const DOUBLE_END = delimiters('"<');
@@ -51,10 +51,11 @@ export class XmlBudget {
       if (kind === 47) {
         const from = open + 2, end = span(text, from, CLOSE_END);
         const name = names.decode(text.subarray(from, end));
+        if (end >= text.length || text[end] === 60) certain = false;
         if (overflow > 0) { overflow--; certain = false; }
         else if (stack.pop() !== name) certain = false;
         if (styleDepth !== null && stack.length + overflow <= styleDepth && certain) styleDepth = null;
-        at = from; continue;
+        at = end; continue;
       }
       if (kind === undefined || kind === 33 || kind === 63) { at = open + 1; continue; }
       const from = open + 1, end = span(text, from, NAME_END);
