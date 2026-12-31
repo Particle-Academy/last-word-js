@@ -539,7 +539,10 @@ const doc = {
 - **Header and footer images may add up to 32 MiB**, each distinct image counted
   once. A picture shown many times is stored in the file once.
 - **Archive limits:** oversize, unsafe or unsupported archives throw the
-  exported `ArchiveRefused` with a constant `reason`.
+  exported `ArchiveRefused` with a constant `reason`. So does a file with more
+  than 256 attributes on one XML element; for a file you trust, raise that:
+  `Agent.read(bytes, { maxAttributes: 1000 })`. `toBytes()` and
+  `convertTemplate(bytes, null, { ... })` take it too.
 
 ## When you build with this kit
 

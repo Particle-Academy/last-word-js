@@ -4,7 +4,7 @@ import { SourceArchive, type ArchiveLimits } from "./source-archive";
 export function unzipSync(data: Uint8Array, limits: ArchiveLimits = {}): Record<string, Uint8Array> {
   const source = SourceArchive.open(data, limits);
   const result: Record<string, Uint8Array> = Object.create(null);
-  for (const name of source.names()) result[name] = source.read(name)!;
+  for (const name of source.names()) result[name] = source.raw(name)!;
   return result;
 }
 

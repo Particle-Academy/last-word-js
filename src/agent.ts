@@ -70,11 +70,13 @@ function assertValid(doc: Any, validator: Validator = new Validator()): void {
  *   The template's body text is never taken.
  * - `templateFirstPageOnly`: the letterhead on page 1 only. The header and footer taken
  *   become Word's first-page ones, and later pages show the document's own.
+ * - `maxAttributes`: how many attributes one XML element of `template` may have, 256 by default.
  */
 export type WriteOptions = {
   template?: Uint8Array | string;
   templateParts?: readonly TemplatePartName[];
   templateFirstPageOnly?: boolean;
+  maxAttributes?: number;
 } & ImageOptions;
 
 /** A validator that knows the names of the images the host registered (CC-fancy-0039). */
@@ -122,7 +124,7 @@ function templateFrom(options?: WriteOptions): DocxTemplate | undefined {
 
   const firstPageOnly = options?.templateFirstPageOnly ?? false;
   if (typeof firstPageOnly !== "boolean") throw new TemplateException("templateFirstPageOnly must be true or false.");
-  return DocxTemplate.open(template, options?.templateParts ?? undefined, firstPageOnly);
+  return DocxTemplate.open(template, options?.templateParts ?? undefined, firstPageOnly, attributeLimit(options));
 }
 
 /**
@@ -156,7 +158,7 @@ function withoutDanglingLinks(doc: Doc): Doc {
 }
 
 /**
- * Read options, all about a .docx. Without the first two the read accepts every tracked
+ * Read options, all about a .docx, but for `maxAttributes`. Without the first two the read accepts every tracked
  * change, and says so in `trackedChanges`.
  *
  * - `refuseTrackedChanges`: throw `TrackedChangesRefused` when the file holds any.
@@ -166,11 +168,14 @@ function withoutDanglingLinks(doc: Doc): Doc {
  *   header many sections show, a footnote marked twice, a chart drawn twice), in bytes of
  *   compact JSON with image data left out. 20,000,000 by default. The first use of each is
  *   free; a repeat past the budget is left out and counted in `unrepresented`.
+ * - `maxAttributes`: how many attributes one XML element may have, in an .odt as well. 256
+ *   by default; a file with more is refused with `ArchiveRefused`, whose `limit` says so.
  */
 export interface ReadOptions {
   refuseTrackedChanges?: boolean;
   preserveTrackedChanges?: boolean;
   maxRepeatedBytes?: number;
+  maxAttributes?: number;
 }
 
 /** The options checked: a string or number where a boolean goes must not quietly read as one or the other. */
@@ -182,7 +187,14 @@ function readOptions(options: ReadOptions = {}): ReadOptions {
     throw new TypeError("The read options refuseTrackedChanges and preserveTrackedChanges cannot both be true: one refuses revisions, the other keeps them.");
   }
   if (!Number.isInteger(maxRepeatedBytes) || maxRepeatedBytes <= 0) throw new TypeError("The read option maxRepeatedBytes must be a whole number above 0.");
-  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes };
+  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes, ...attributeLimit(options) };
+}
+
+/** The `maxAttributes` option, checked: the most attributes one XML element of a package may have. */
+function attributeLimit({ maxAttributes }: { maxAttributes?: number } = {}): { maxAttributes?: number } {
+  if (maxAttributes === undefined) return {};
+  if (!Number.isSafeInteger(maxAttributes) || maxAttributes < 1) throw new TypeError("The option maxAttributes must be a whole number, 1 or more.");
+  return { maxAttributes };
 }
 
 /** The document a supported file holds, read by the reader its content calls for. */
@@ -192,7 +204,7 @@ function readAny(bytes: Uint8Array, options: ReadOptions): Doc {
     case Format.DOCX:
       return new DocxReader(options).read(bytes);
     case Format.ODT:
-      return new OdtReader().read(bytes);
+      return new OdtReader(options).read(bytes);
     case Format.RTF:
       return new RtfReader().read(bytes);
     case Format.DOC:
@@ -348,9 +360,9 @@ export const Agent = {
    *
    * Macro-enabled packages (.dotm, .docm) are refused, never converted. Throws
    * `OfficeTemplateRefused`, `ArchiveRefused`, or `UnsupportedFormatException`
-   * for anything that is not a Word or ODF text package.
+   * for anything that is not a Word or ODF text package. `options.maxAttributes`: see `ReadOptions`.
    */
-  convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null): Uint8Array {
+  convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: { maxAttributes?: number }): Uint8Array {
     const bytes = toU8(input);
     const format = detectFormat(bytes);
     if (format !== Format.DOCX && format !== Format.ODT) {
@@ -360,7 +372,7 @@ export const Agent = {
           + (format === Format.UNKNOWN ? "; these bytes are neither." : `; this is a .${format} file.`),
       );
     }
-    return convertOfficeTemplate(bytes, to);
+    return convertOfficeTemplate(bytes, to, attributeLimit(options));
   },
 
   /** Alias for {@see read}. */
@@ -557,8 +569,8 @@ export const Agent = {
 };
 
 /** {@link Agent.convertTemplate} as a plain function. */
-export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null): Uint8Array {
-  return Agent.convertTemplate(input, to);
+export function convertTemplate(input: Uint8Array | ArrayBuffer, to: SourceKind | null = null, options?: { maxAttributes?: number }): Uint8Array {
+  return Agent.convertTemplate(input, to, options);
 }
 
 /** Block types by first appearance: "2 paragraph, 1 table". */

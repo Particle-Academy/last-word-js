@@ -1,17 +1,25 @@
 import { crc32 } from "./crc32";
 import { inflateRaw } from "./inflate";
 import { ArchiveRefused } from "../exceptions";
+import { checkAttributes } from "./tag-limit";
 export interface ArchiveLimits {
   maxArchiveBytes?: number;
   maxEntries?: number;
   maxPartBytes?: number;
   maxExpandedBytes?: number;
   maxCompressionRatio?: number;
+  /** Attributes of one XML element, namespace declarations included. Default 256. */
+  maxAttributes?: number;
 }
 export const DEFAULT_ARCHIVE_LIMITS: Readonly<Required<ArchiveLimits>> = Object.freeze({
   maxArchiveBytes: 67108864, maxEntries: 16384, maxPartBytes: 67108864,
   maxExpandedBytes: 268435456, maxCompressionRatio: 1000,
+  maxAttributes: 256,
 });
+/** The archive limits among a caller's options. */
+export function archiveOptions(options: { maxAttributes?: number } = {}): ArchiveLimits {
+  return options.maxAttributes === undefined ? {} : { maxAttributes: options.maxAttributes };
+}
 type Part = { name: string; method: number; crc: number; size: number; compressed: number; start: number } & ArchiveEntry;
 
 /**
@@ -40,7 +48,11 @@ export class SourceArchive {
     private readonly parts: Map<string, Uint8Array>,
     private readonly records: ArchiveEntry[] = [],
     private readonly archiveComment: Uint8Array = new Uint8Array(),
+    private readonly maxAttributes: number = DEFAULT_ARCHIVE_LIMITS.maxAttributes,
   ) {}
+
+  /** The parts `read()` has checked. */
+  private readonly checked = new Set<string>();
 
   static open(input: Uint8Array, options: ArchiveLimits = {}): SourceArchive {
     for (const [key, value] of Object.entries(options)) {
@@ -63,11 +75,21 @@ export class SourceArchive {
     }
     const entries: ArchiveEntry[] = records.map(({ name, size, crc, local, finish, central, centralLength, flags, method, localExtra }) =>
       ({ name, size, crc, local, finish, central, centralLength, flags, method, localExtra }));
-    return new SourceArchive(bytes, parts, entries, comment);
+    return new SourceArchive(bytes, parts, entries, comment, limits.maxAttributes);
   }
 
   names(): string[] { return [...this.parts.keys()]; }
-  read(name: string): Uint8Array | null { return this.parts.get(name)?.slice() ?? null; }
+  /** A part to be parsed as XML, or null when there is none. Refused when an element of it has more than `maxAttributes`. */
+  read(name: string): Uint8Array | null {
+    const part = this.parts.get(name);
+    if (part !== undefined && !this.checked.has(name)) {
+      checkAttributes(part, this.maxAttributes);
+      this.checked.add(name);
+    }
+    return this.raw(name);
+  }
+  /** A part that nothing parses, such as a picture. */
+  raw(name: string): Uint8Array | null { return this.parts.get(name)?.slice() ?? null; }
   toBytes(): Uint8Array { return this.original.slice(); }
   /** Verified member records in central-directory order. */
   entries(): ArchiveEntry[] { return this.records.map((entry) => ({ ...entry })); }

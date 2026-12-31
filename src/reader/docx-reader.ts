@@ -12,7 +12,7 @@
 import { base64Encode } from "../helpers/image-size";
 import { ByText } from "../helpers/by-text";
 import type { Block, Doc, DocStyles, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
-import { SourceArchive } from "../zip/source-archive";
+import { SourceArchive, archiveOptions } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
@@ -255,9 +255,11 @@ export class DocxReader {
   private marksGone = false;
 
   /** `refuseTrackedChanges` throws on a file that holds any; `preserveTrackedChanges` keeps them in the model; `maxRepeatedBytes`: see `Repeats`. */
-  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean; maxRepeatedBytes?: number } = {}) {}
+  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean; maxRepeatedBytes?: number; maxAttributes?: number } = {}) {}
 
   private parts: Record<string, Uint8Array> = {};
+  /** The same parts; one that is parsed comes from here, which checks it. */
+  private source: SourceArchive | null = null;
   private rels = new Map<string, RelInfo>();
   private numOrdered = new Map<string, boolean>();
   /** Each list's levels, by numId and ilvl: their own paragraph properties. */
@@ -387,10 +389,11 @@ export class DocxReader {
   private sectionTargets: Record<string, Record<string, string>> = { header: {}, footer: {} };
 
   read(bytes: Uint8Array): Doc {
-    const source = SourceArchive.open(bytes);
+    const source = SourceArchive.open(bytes, archiveOptions(this.options));
+    this.source = source;
     const kind = sourceKind(source);
     this.parts = Object.create(null) as Record<string, Uint8Array>;
-    for (const name of source.names()) this.parts[name] = source.read(name)!;
+    for (const name of source.names()) this.parts[name] = source.raw(name)!;
     const tracked = this.countTrackedChanges();
     const isTracked = Object.values(tracked).some((n) => n > 0);
     if (isTracked && this.options.refuseTrackedChanges === true) throw new TrackedChangesRefused(tracked);
@@ -962,7 +965,7 @@ export class DocxReader {
   // ── Parts / metadata ─────────────────────────────────────────────────────
 
   private partText(name: string): string | null {
-    const part = this.parts[name];
+    const part = this.source?.read(name) ?? null;
     return part ? decodePart(part) : null;
   }
 

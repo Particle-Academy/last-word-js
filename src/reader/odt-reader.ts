@@ -33,7 +33,7 @@
 import { append, phpTrim, trimEndOf, trimStartOf } from "../util";
 import { Schema } from "../schema/schema";
 import type { Block, Doc } from "../schema/types";
-import { SourceArchive } from "../zip/source-archive";
+import { SourceArchive, archiveOptions } from "../zip/source-archive";
 import { DOCUMENT, TEMPLATE, sourceKind, type SourceKind } from "../zip/office-template";
 import { isElement, parseDom, textContent, type DomElement } from "./odt/xml-dom";
 import { declaresDoctype, decodePart } from "./part-xml";
@@ -59,6 +59,8 @@ export class OdtReader {
   private listStyles = new Map<string, DomElement>();
   private repeatedCells = 0;
   private sourceKind: SourceKind = DOCUMENT;
+
+  constructor(private readonly options: { maxAttributes?: number } = {}) {}
 
   read(bytes: Uint8Array): Doc {
     const parts = this.parts(bytes);
@@ -87,7 +89,7 @@ export class OdtReader {
   // ─── Archive ──────────────────────────────────────────────────────────
 
   private parts(bytes: Uint8Array): Record<string, string> {
-    const source = SourceArchive.open(bytes, { maxPartBytes: MAX_PART_BYTES });
+    const source = SourceArchive.open(bytes, { maxPartBytes: MAX_PART_BYTES, ...archiveOptions(this.options) });
     this.sourceKind = sourceKind(source);
     const entries: Record<string, Uint8Array> = Object.create(null);
     for (const name of ["content.xml", "styles.xml", "meta.xml"]) {

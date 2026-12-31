@@ -278,7 +278,7 @@ function takePart(zip: SourceArchive, source: string, kind: SectionKind, carried
     if (name === undefined) {
       const file = from.slice(from.lastIndexOf("/") + 1);
       const ext = file.includes(".") ? file.slice(file.lastIndexOf(".") + 1).toLowerCase() : "";
-      const image = zip.read(from);
+      const image = zip.raw(from);
       if (image === null) throw new TemplateException(`An image in the template's ${kind} is missing from the package.`);
       if (!Object.prototype.hasOwnProperty.call(TEMPLATE_MEDIA, ext) || !looksLike(ext, image)) {
         throw new TemplateException(`An image in the template's ${kind} is not a PNG, JPEG, GIF, BMP, TIFF, EMF or WMF.`);
@@ -290,7 +290,7 @@ function takePart(zip: SourceArchive, source: string, kind: SectionKind, carried
       name = `word/media/template${carried.mediaNames.size + 1}.${ext}`;
       carried.mediaNames.set(from, name);
     }
-    carried.media.set(name, zip.read(from)!);
+    carried.media.set(name, zip.raw(from)!);
     out += `<Relationship Id="${Xml.attr(id)}" Type="${REL_PREFIX}image" Target="${Xml.attr(name.slice("word/".length))}"/>`;
   }
 

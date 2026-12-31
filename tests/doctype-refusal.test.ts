@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { Agent, OfficeTemplateRefused, unzipSync, zipSync } from "../src";
+import { Agent, ArchiveRefused, OfficeTemplateRefused, unzipSync, zipSync } from "../src";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -196,7 +196,7 @@ describe("the package's own declaration", () => {
   it("refuses an encoding this port cannot read, which would otherwise declare nothing", () => {
     const parts = declaringMacros();
     parts["[Content_Types].xml"] = declare(text(parts["[Content_Types].xml"]!), "UTF-7");
-    expect(() => Agent.read(zip(parts))).toThrow(OfficeTemplateRefused);
+    expect(() => Agent.read(zip(parts))).toThrow(ArchiveRefused);
   });
 
   it("leaves a merely malformed declaration as it was", () => {

@@ -2,8 +2,20 @@ import type { ValidationError } from "./schema/types";
 
 /** Archive refusal without document names or content in the message. */
 export class ArchiveRefused extends Error {
-  constructor(public readonly reason: string) {
-    super(`Source archive refused: ${reason}`);
+  /**
+   * A refusal that names the limit it is over (`maxAttributes`) has it in `limit`, its value
+   * in `max` and what the file needs in `actual`; they are null for every other one.
+   */
+  constructor(
+    public readonly reason: string,
+    public readonly limit: string | null = null,
+    public readonly max: number | null = null,
+    public readonly actual: number | null = null,
+    detail: string | null = null,
+  ) {
+    const why = detail ?? (limit !== null && max !== null && actual !== null
+      ? `${limit} is ${max.toLocaleString("en-US")}; this file needs at least ${actual.toLocaleString("en-US")}` : null);
+    super(`Source archive refused: ${reason}${why === null ? "" : ` (${why})`}`);
     this.name = "ArchiveRefused";
     Object.setPrototypeOf(this, ArchiveRefused.prototype);
   }

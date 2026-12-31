@@ -1,8 +1,8 @@
 import { decodeExactly, decodePart, partIsRefused } from "../reader/part-xml";
 import { parseDom } from "../reader/odt/xml-dom";
 import { isWellFormed } from "../reader/well-formed";
-import { TemplateException } from "../exceptions";
-import { SourceArchive } from "../zip/source-archive";
+import { ArchiveRefused, TemplateException } from "../exceptions";
+import { SourceArchive, type ArchiveLimits } from "../zip/source-archive";
 import { SECTION_KINDS, TemplateSection } from "./template-section";
 
 /** What `templateParts` may name. `styles` brings the theme with it. */
@@ -69,18 +69,23 @@ export class DocxTemplate {
    * the FIRST page's only. Both checked here: a typo such as `header` would otherwise
    * quietly produce a document without the letterhead.
    */
-  static open(bytes: Uint8Array, wanted: unknown = DEFAULT_PARTS, firstPageOnly = false): DocxTemplate {
+  static open(bytes: Uint8Array, wanted: unknown = DEFAULT_PARTS, firstPageOnly = false, limits: ArchiveLimits = {}): DocxTemplate {
     const parts = partNames(wanted);
-    let zip: SourceArchive;
     try {
-      zip = SourceArchive.open(bytes);
+      return DocxTemplate.from(SourceArchive.open(bytes, limits), parts, firstPageOnly);
     } catch (cause) {
+      if (cause instanceof TemplateException) throw cause;
+      if (cause instanceof ArchiveRefused && cause.limit !== null) {
+        throw new TemplateException(`The template is over the limit ${cause.limit}: it is ${cause.max}, and this file needs at least ${cause.actual}.`, cause);
+      }
       throw new TemplateException(
         "The template is not a readable .dotx/.docx package (it did not open as a zip).",
         cause,
       );
     }
+  }
 
+  private static from(zip: SourceArchive, parts: ReturnType<typeof partNames>, firstPageOnly: boolean): DocxTemplate {
     const kinds = SECTION_KINDS.filter((kind) => parts.has(`${kind}s`));
     const section = kinds.length > 0 || parts.has("page") ? TemplateSection.from(zip, kinds, parts.has("page"), firstPageOnly) : null;
     if (!parts.has("styles")) return new DocxTemplate(null, null, new Set(), section);
