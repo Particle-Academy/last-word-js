@@ -79,9 +79,11 @@ function namespaceLookups(text: string): number {
   const declared = occurrences(text, "xmlns", 0);
   if (declared * names(text, 0, text.length) <= FEW) return declared * names(text, 0, text.length);
   const around: number[] = []; // the declarations in scope outside each element around this place
+  const last = text.lastIndexOf("xmlns"); // past it the scope only shrinks
   let lookups = 0;
   let scope = 0; // and here
   for (let at = 0; at < text.length; ) {
+    if (at > last) return lookups + scope * names(text, at, text.length);
     let end: number | null;
     const next = text[at] === "<" ? (text[at + 1] ?? "") : "";
     if (next === "" || next === "!" || next === "?") {
