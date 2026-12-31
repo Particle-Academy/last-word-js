@@ -420,16 +420,13 @@ describe("fancy-conformance: doc-model/shared", () => {
     return Object.fromEntries(KEYWORDS.filter((key) => at?.[key] !== undefined).map((key) => [key, at[key]]));
   }
 
-  /** Properties last-word has that the pinned suite does not list yet, by definition. The suite gains `styles` with the release that ships it; then this goes. */
-  const AHEAD: Record<string, string[]> = { document: ["styles"] };
-
   it("satisfies the last-word half of every row", () => {
     const { cases } = loadSuite("doc-model/shared");
     const failed: string[] = [];
     for (const each of cases) {
       const expected = each.expected as { both?: string[]; lastWordOnly?: string[]; lastWord?: unknown };
       const { def } = each.input as { def: string };
-      const want = each.fn === "compare" ? [...new Set([...(expected.both ?? []), ...(expected.lastWordOnly ?? []), ...(AHEAD[def] ?? [])])].sort() : expected.lastWord;
+      const want = each.fn === "compare" ? [...new Set([...(expected.both ?? []), ...(expected.lastWordOnly ?? [])])].sort() : expected.lastWord;
       const got = answer(each.fn as string, def);
       if (!deepEquals(got, want)) failed.push(`${each.id} expected ${JSON.stringify(want)} got ${JSON.stringify(got)}`);
     }
