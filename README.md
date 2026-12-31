@@ -1,15 +1,39 @@
 # @particle-academy/last-word
 
-Before XML trees are built, reads count structure and style metadata across the
-unique parts read. Defaults: `maxStructureElements` 500,000 (outside style
-metadata), `maxStyles` 5,000 (styles, numbering, fonts and themes), and
-`maxTotalAttributes` 250,000 (including namespace declarations). These positive
-integer options work with reads, template write options and conversions. Raise
-them only for trusted documents. Refusals use `ArchiveRefused`, reason
-`archive_limit`, with `limit`, `max` and `actual`. Counts are conservative for
-uncertain malformed markup. Cached parts are counted once; each read starts a
-new budget. The existing repeated-output budget remains separate.
+## XML and model budgets
 
+Before constructing an XML tree, reads and template operations count the unique
+parts they read. All four limits are configurable positive integers:
+
+| Option | Default | What counts |
+| --- | ---: | --- |
+| `maxModelElements` | 400,000 | Model-bearing paragraphs, runs and cells outside style metadata (`p`, `r`, `tc`; also `h`, `span`, `table-cell`, `a` in ODT `content.xml`). This is an input count, not an exact returned-object count. |
+| `maxStructureElements` | 2,000,000 | All XML elements outside style metadata, including the model-bearing elements above. |
+| `maxStyles` | 100,000 | All elements in styles, numbering, font tables and themes, and in inline styles/automatic-styles scopes; not just style definitions. |
+| `maxTotalAttributes` | 2,500,000 | All attributes, including namespace declarations, in every part read. |
+
+These budgets overlap: a paragraph counts toward both the model-bearing and
+structure budgets. Cached parts count once; each archive starts new counts.
+Malformed markup is counted conservatively. The existing archive byte, per-tag,
+namespace, depth and repeated-output limits remain separate.
+
+Exceeding one raises `ArchiveRefused` with reason `archive_limit`; `limit`,
+`max` and `actual` identify the budget (the limit names are camelCase in all
+runtimes). Pass options to `read()`, `fromBytes()`, `toBytes()`, `write()`
+or `convertTemplate()`.
+
+Lower **all four options** above for a server with less memory. Read large
+documents in a background job with an app-owned time and memory limit. Raise a
+named limit only for a document you trust and after measuring it. These counts
+are not a universal memory or time guarantee: strings, images, runtime and
+model shape still matter.
+
+A fresh v24.22.1 process on Windows reading a 6,200,374-byte
+DOCX near all four defaults measured **1,634,750,464 bytes private peak** and
+**1,651,355,648 bytes working-set peak** (decimal GB: 1.635 /
+1.651), in 14.070 seconds. This is one
+stress measurement, not a bound for every accepted file. A large document
+can still need substantially more RAM than its compressed size.
 
 [![Fancified](art/fancified.svg)](https://particle.academy)
 

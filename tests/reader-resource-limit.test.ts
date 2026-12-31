@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { deflateRawSync } from "node:zlib";
 import { crc32 } from "../src/zip/crc32";
-import { SourceArchive } from "../src/zip/source-archive";
+import { SourceArchive, DEFAULT_ARCHIVE_LIMITS } from "../src/zip/source-archive";
+import { XmlBudget } from "../src/zip/xml-budget";
 import { ArchiveRefused } from "../src/exceptions";
 import { Agent } from "../src/agent";
 import cases from "./fixtures/reader-resource-cases.json";
@@ -75,9 +76,9 @@ describe("reader resource budgets before XML trees", () => {
     expect(answer(() => source.read("part.xml"))[1]).toBe("maxStructureElements");
   });
   for (const [name, max, xml] of [
-    ["maxStructureElements", 500000, "<r>" + "<p/>".repeat(500000) + "</r>"],
-    ["maxStyles", 5000, "<styles>" + "<style/>".repeat(5000) + "</styles>"],
-    ["maxTotalAttributes", 250000, '<r one="1">' + ("<p" + Array.from({ length: 250 }, (_, i) => ` a${i}="1"`).join("") + "/>").repeat(1000) + "</r>"],
+    ["maxStructureElements", 2000000, "<r>" + "<q/>".repeat(2000000) + "</r>"],
+    ["maxStyles", 100000, "<styles>" + "<style/>".repeat(100000) + "</styles>"],
+    ["maxTotalAttributes", 2500000, '<r one="1">' + ("<p" + Array.from({ length: 250 }, (_, i) => ` a${i}="1"`).join("") + "/>").repeat(10000) + "</r>"],
   ] as const) it(`enforces default ${name}`, () => {
     const source = SourceArchive.open(zipped({ "part.xml": xml }));
     expect(answer(() => source.read("part.xml"))).toEqual(["archive_limit", name, max, max + 1]);
@@ -98,4 +99,31 @@ describe("reader resource budgets before XML trees", () => {
     const xml = "<r><![CDATA[" + "<fake>".repeat(260) + " ".repeat(10000001) + "</fake>".repeat(260) + "]]>" + "<p/>".repeat(301) + "</r>";
     expect(answer(() => SourceArchive.open(zipped({ "part.xml": xml }), { maxStructureElements: 300 }).read("part.xml"))).toEqual(["archive_limit", "maxStructureElements", 300, 301]);
   });
+});
+
+it("honours a public model element budget", () => {
+  const bytes = Agent.toBytes({ blocks: [{ type: "paragraph", runs: [{ text: "Example" }] }] });
+  expect(answer(() => Agent.read(bytes, { maxModelElements: 1 } as never))).toEqual(["archive_limit", "maxModelElements", 1, 2]);
+  expect(Agent.read(bytes, { maxModelElements: 10000 } as never)).toEqual(Agent.read(bytes));
+});
+it("validates the public model element budget", () => {
+  expect(() => Agent.read(Agent.toBytes({ blocks: [] }), { maxModelElements: false } as never)).toThrow("The option maxModelElements must be a whole number, 1 or more.");
+});
+
+it("enforces the default model budget", () => {
+  expect(answer(() => SourceArchive.open(zipped({ "part.xml": "<root>" + "<p/>".repeat(400001) + "</root>" })).read("part.xml"))).toEqual(["archive_limit", "maxModelElements", 400000, 400001]);
+});
+
+it("pre-counts large UTF8 content without decoding the whole body", () => {
+  const data = enc.encode("<root>" + "x".repeat(1000000) + "🦊</root>");
+  const decode = vi.spyOn(TextDecoder.prototype, "decode");
+  try {
+    new XmlBudget(DEFAULT_ARCHIVE_LIMITS).check(data, "part.xml");
+    expect(Math.max(0, ...decode.mock.calls.map(([input]) => input?.byteLength ?? 0))).toBeLessThan(1024);
+  } finally { decode.mockRestore(); }
+});
+
+for (const name of ["maxStyles", "maxTotalAttributes"] as const) it(`forwards public ${name}`, () => {
+  const bytes = Agent.toBytes({ blocks: [{ type: "paragraph", runs: [{ text: "Example" }] }] });
+  expect(answer(() => Agent.read(bytes, { [name]: 1 }))).toEqual(["archive_limit", name, 1, 2]);
 });

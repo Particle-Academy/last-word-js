@@ -56,9 +56,8 @@ describe("pictures alike but for a byte", () => {
     }
     const file = docx(`${body}<w:sectPr/>`, parts, heads);
 
-    // Repeated picture metadata exceeds the default aggregate attribute budget.
     let doc: Any;
-    expect(seconds(() => (doc = Agent.read(file, { maxTotalAttributes: 500000 }))), "read").toBeLessThan(LIMIT);
+    expect(seconds(() => (doc = Agent.read(file))), "read").toBeLessThan(LIMIT);
     expect(seconds(() => expect(Agent.validate(doc)).toEqual([])), "validate").toBeLessThan(LIMIT);
     let written = new Uint8Array();
     expect(seconds(() => (written = Agent.toBytes(doc))), "write").toBeLessThan(LIMIT);
@@ -67,7 +66,7 @@ describe("pictures alike but for a byte", () => {
     // Each is still itself, from the file and after writing.
     const last = doc.blocks.filter((b: Any) => b.page?.header).at(-1).page.header.blocks;
     ids.forEach((i) => expect(last[i].src === url(png(MB, i + 1)), `picture ${i}`).toBe(true));
-    const again = Agent.read(written, { maxTotalAttributes: 500000 }) as Any;
+    const again = Agent.read(written) as Any;
     expect(new Set(again.page.header.blocks.slice(0, PICTURES).map((b: Any) => b.src)).size).toBe(PICTURES);
   });
 

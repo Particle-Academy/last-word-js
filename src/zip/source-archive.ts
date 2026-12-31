@@ -13,25 +13,27 @@ export interface ArchiveLimits {
   maxAttributes?: number;
   /** The namespace declarations in scope, added up over the elements and attributes of a file. Default 250,000,000. */
   maxNamespaceLookups?: number;
-  /** XML elements outside style metadata, across unique parts. Default 500,000. */
+  /** XML elements outside style metadata, across unique parts. Default 2,000,000. */
   maxStructureElements?: number;
-  /** Style, numbering, font and theme elements. Default 5,000. */
+  /** Style, numbering, font and theme elements. Default 100,000. */
   maxStyles?: number;
-  /** Attributes across unique XML parts, namespaces included. Default 250,000. */
+  /** Attributes across unique XML parts, namespaces included. Default 3,000,000. */
   maxTotalAttributes?: number;
+  /** Model-bearing XML elements (paragraphs, runs, cells and ODF equivalents). Default 400,000. */
+  maxModelElements?: number;
 }
 export const DEFAULT_ARCHIVE_LIMITS: Readonly<Required<ArchiveLimits>> = Object.freeze({
   maxArchiveBytes: 67108864, maxEntries: 16384, maxPartBytes: 67108864,
   maxExpandedBytes: 268435456, maxCompressionRatio: 1000,
   maxAttributes: 256, maxNamespaceLookups: 250000000,
-  maxStructureElements: 500000, maxStyles: 5000, maxTotalAttributes: 250000,
+  maxStructureElements: 2000000, maxStyles: 100000, maxTotalAttributes: 2500000, maxModelElements: 400000,
 });
 /** The limits on the XML of a package that `read()`, `toBytes()` and `convertTemplate()` take. */
-export type XmlLimits = Pick<ArchiveLimits, "maxAttributes" | "maxNamespaceLookups" | "maxStructureElements" | "maxStyles" | "maxTotalAttributes">;
+export type XmlLimits = Pick<ArchiveLimits, "maxAttributes" | "maxNamespaceLookups" | "maxStructureElements" | "maxStyles" | "maxTotalAttributes" | "maxModelElements">;
 /** Those among a caller's options. */
 export function xmlLimits(options: XmlLimits = {}): XmlLimits {
   const limits: XmlLimits = {};
-  for (const key of ["maxAttributes", "maxNamespaceLookups", "maxStructureElements", "maxStyles", "maxTotalAttributes"] as const) {
+  for (const key of ["maxAttributes", "maxNamespaceLookups", "maxStructureElements", "maxStyles", "maxTotalAttributes", "maxModelElements"] as const) {
     if (options[key] !== undefined) limits[key] = options[key];
   }
   return limits;

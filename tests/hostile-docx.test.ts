@@ -201,11 +201,9 @@ describe("long and deep files", () => {
   const texts = (runs: Any[]): number => runs.reduce((n, r) => n + r.text.length, 0);
 
   it("reads a container of 200,000 children", { timeout: 60000 }, () => {
-    // Exercise the parser beyond the default structure budget, explicitly.
-    const budget = { maxStructureElements: 700000 };
-    const link = Agent.read(docx(p(`<w:hyperlink w:anchor="a">${many(200000, run("<w:t>x</w:t>"))}</w:hyperlink>`)), budget) as Any;
+    const link = Agent.read(docx(p(`<w:hyperlink w:anchor="a">${many(200000, run("<w:t>x</w:t>"))}</w:hyperlink>`))) as Any;
     expect(texts(link.blocks[0].runs)).toBe(200000);
-    const sdt = Agent.read(docx(`<w:sdt><w:sdtContent>${many(200000, words("x"))}</w:sdtContent></w:sdt>`), budget) as Any;
+    const sdt = Agent.read(docx(`<w:sdt><w:sdtContent>${many(200000, words("x"))}</w:sdtContent></w:sdt>`)) as Any;
     expect(sdt.blocks).toHaveLength(200000);
     expect(Agent.validate({ blocks: many(200000, "x").split("").map(() => ({ type: "nope" })) })).toHaveLength(200000);
   });

@@ -127,8 +127,7 @@ describe("a document is read in the time its length takes, whatever its styles a
 
   it.each(files)("%s", (_name, bytes) => {
     const file = bytes();
-    // Large parser controls opt into a larger trusted style budget.
-    const doc = within(() => Agent.read(file, { maxStyles: 100000 }));
+    const doc = within(() => Agent.read(file));
     expect(doc.blocks.length).toBeGreaterThan(0);
     expect(Agent.validate(doc)).toEqual([]);
   });

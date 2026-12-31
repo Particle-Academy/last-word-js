@@ -142,8 +142,7 @@ describe("formatting that comes from styles", () => {
     ],
   ])("reads hostile styles in the time their length takes: %s", (_name, styles) => {
     const start = performance.now();
-    // These deliberate controls exceed the default style budget.
-    const read = Agent.read(paragraph(styles()), { maxStyles: 100000 });
+    const read = Agent.read(paragraph(styles()));
     expect(performance.now() - start).toBeLessThan(10_000);
     expect(Agent.validate(read)).toEqual([]);
     expect(JSON.stringify(read).length).toBeLessThan(2_000_000);
