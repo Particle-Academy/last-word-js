@@ -7,35 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-30
+
 ### Added
 
 - **Sizes and spacing are settings of the document.** A new optional `styles` object sets the size, the
   space before and after, the line height and the indent of `title`, `heading1` to `heading6`,
   `paragraph`, `list`, `quote`, `codeBlock`, `inlineCode` and `footnote`, once for the whole document:
   `{"styles": {"heading1": {"size": 20}, "paragraph": {"spaceAfter": 6}}}`. The names and the defaults are
-  the same in the PHP, Node and Python packages. A block or run that says otherwise wins, and a
-  document without `styles` is written byte for byte as before. The README has the table.
+  the same in the PHP, Node and Python packages. A block or run that says otherwise wins. The
+  README has the table. Three defaults changed in this package: see the default look below.
   **Consumer action:** none.
 - `Agent.styles(doc)` gives every size and space a document is written with, in the shape of `styles`, and
   `Agent.styles()` the defaults, for a settings form.
-
-### Security
-
-- **BREAKING: a file with more than 256 attributes on one XML element is refused** with `ArchiveRefused`:
-  `reason` is `archive_limit`, and the new `limit`, `max` and `actual`, and the message, name the limit
-  `maxAttributes`, its value and what the file needs. This package reads such a file quickly, but not every
-  reader does, and the PHP, Node and Python packages give one file one answer. A part in an encoding that
-  these files do not use (UTF-7 or EBCDIC, say) is refused too, with the reason `archive_unsupported`. Files
-  from Office, LibreOffice and this package are far below the limit and read as before.
-  **Consumer action:** none. If a file you trust is refused, raise the limit:
-  `Agent.read(bytes, { maxAttributes: 1000 })`. `fromBytes()`, `toBytes()` (for a template) and
-  `convertTemplate()`, in a new last argument, take it too. A template over it throws `TemplateException`,
-  as for the other limits.
-- **BREAKING: a file with more than 250 million namespace lookups is refused** the same way, with the limit
-  `maxNamespaceLookups`: the declarations in scope, added up over the elements and attributes of the file.
-  Files from Office, LibreOffice and this package are far below it.
-  **Consumer action:** none. If a file you trust is refused, raise the limit:
-  `Agent.read(bytes, { maxNamespaceLookups: 1_000_000_000 })`, wherever `maxAttributes` goes.
 
 ### Changed
 
@@ -78,6 +62,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `styles: { heading1: { size: 20 }, list: { spaceAfter: 8 }, inlineCode: { size: 11 } }`. Give `inlineCode` your
   `defaultSize` if you set one. Inline code used to take the size of the text around it, so code inside a
   heading or a footnote also needs a `size` on its run.
+
+### Security
+
+- **BREAKING: a file with more than 256 attributes on one XML element is refused** with `ArchiveRefused`:
+  `reason` is `archive_limit`, and the new `limit`, `max` and `actual`, and the message, name the limit
+  `maxAttributes`, its value and what the file needs. This package reads such a file quickly, but not every
+  reader does, and the PHP, Node and Python packages give one file one answer. A part in an encoding that
+  these files do not use (UTF-7 or EBCDIC, say) is refused too, with the reason `archive_unsupported`. Files
+  from Office, LibreOffice and this package are far below the limit and read as before.
+  **Consumer action:** none. If a file you trust is refused, raise the limit:
+  `Agent.read(bytes, { maxAttributes: 1000 })`. `fromBytes()`, `toBytes()` (for a template) and
+  `convertTemplate()`, in a new last argument, take it too. A template over it throws `TemplateException`,
+  as for the other limits.
+- **BREAKING: a file with more than 250 million namespace lookups is refused** the same way, with the limit
+  `maxNamespaceLookups`: the declarations in scope, added up over the elements and attributes of the file.
+  Files from Office, LibreOffice and this package are far below it.
+  **Consumer action:** none. If a file you trust is refused, raise the limit:
+  `Agent.read(bytes, { maxNamespaceLookups: 1_000_000_000 })`, wherever `maxAttributes` goes.
 
 ## [0.19.2] - 2026-12-30
 
