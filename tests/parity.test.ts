@@ -35,9 +35,9 @@ const namedImages = namedImagesFixture as any;
 
 const PHP_SCRIPT = join(__dirname, "..", "scripts", "php-tobytes.php");
 
-/** `php` may only resolve through the shell (Herd shims etc.). */
+/** Run the PHP executable directly, preserving argument boundaries. */
 function php(args: string[], opts: Parameters<typeof execFileSync>[2] = {}): Buffer {
-  return execFileSync("php", args, { shell: true, ...opts }) as Buffer;
+  return execFileSync("php", args, { windowsHide: true, ...opts }) as Buffer;
 }
 
 function phpAvailable(): boolean {

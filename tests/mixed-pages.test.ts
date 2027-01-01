@@ -360,7 +360,7 @@ describe("the reader", () => {
     const input = join(dir, `${safe}.json`);
     const out = join(dir, `${safe}.docx`);
     writeFileSync(input, JSON.stringify(doc));
-    execFileSync("php", [SCRIPT, input, out], { shell: true, windowsHide: true });
+    execFileSync("php", [SCRIPT, input, out], { windowsHide: true });
     return new Uint8Array(readFileSync(out));
   }
 

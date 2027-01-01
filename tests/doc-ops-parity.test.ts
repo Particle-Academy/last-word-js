@@ -22,9 +22,9 @@ import { type Any, EDITS, lwOpsDoc, p, randomBlockEdits, seeded } from "./doc-op
 
 const PHP_SCRIPT = join(__dirname, "..", "scripts", "php-diff.php");
 
-/** `php` may only resolve through the shell (Herd shims etc.). */
+/** Run the PHP executable directly, preserving argument boundaries. */
 function php(args: string[], opts: Parameters<typeof execFileSync>[2] = {}): Buffer {
-  return execFileSync("php", args, { shell: true, maxBuffer: 256 * 1024 * 1024, ...opts }) as Buffer;
+  return execFileSync("php", args, { windowsHide: true, maxBuffer: 256 * 1024 * 1024, ...opts }) as Buffer;
 }
 
 function phpAvailable(): boolean {

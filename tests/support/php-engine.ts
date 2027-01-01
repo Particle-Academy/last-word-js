@@ -14,7 +14,7 @@ const SCRIPT = join(__dirname, "..", "..", "scripts", "php-diff.php");
 vi.setConfig({ testTimeout: 60_000 });
 
 function php(args: string[]): string {
-  return execFileSync("php", args, { shell: true, maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
+  return execFileSync("php", args, { windowsHide: true, maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }).toString("utf8");
 }
 
 /** Whether a PHP last-word is there to compare with: LAST_WORD_PHP_SRC, or the sibling checkout. */
