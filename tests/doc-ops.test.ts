@@ -207,4 +207,15 @@ describe("Agent.diff / Agent.reduce", () => {
 
     expect(variant.properties.key.minLength).toBe(1);
   });
+
+  // The position of a block was taken for its depth, so block 4,097 counted as nested too deeply.
+  it("compares documents with thousands of blocks", () => {
+    const a = { blocks: Array.from({ length: 4200 }, (_, i) => p(`line ${i}`)) };
+    const b = { blocks: [...a.blocks.slice(0, -1), p("changed")] };
+    const ops = Agent.diff(a, b);
+
+    expect(ops).toHaveLength(1);
+    expect(ops[0]!.op).not.toBe("doc.replace");
+    expect(Agent.reduce(a, ops)).toStrictEqual(b);
+  });
 });

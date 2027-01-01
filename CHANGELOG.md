@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documents from other people; raise a limit only for trusted files
   after measuring them.
 
+### Fixed
+
+- `Agent.diff()` compares documents with more than 4,096 blocks. It refused them as nested too
+  deeply. **Consumer action:** none.
+
 ## [0.21.0] - 2026-12-31
 
 ### Security

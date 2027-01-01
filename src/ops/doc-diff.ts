@@ -229,8 +229,8 @@ export const DocDiff = {
  *    move.
  */
 function listOps(kind: DocOpKind, path: string, from: readonly Any[], to: readonly Any[]): Any[] {
-  const hashFrom = from.map(canon);
-  const hashTo = to.map(canon);
+  const hashFrom = from.map((item) => canon(item));
+  const hashTo = to.map((item) => canon(item));
   const n = from.length;
   const m = to.length;
 
