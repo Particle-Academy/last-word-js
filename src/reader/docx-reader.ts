@@ -2496,7 +2496,7 @@ export class DocxReader {
     const again = this.charts.has(partName);
     if (!again) {
       const xml = uri === NS_C && rel !== undefined ? this.partText(partName) : null;
-      this.charts.set(partName, xml !== null ? readChart(xml) : null);
+      this.charts.set(partName, xml !== null ? readChart(xml, bytes => this.repeats.chargeBytes(bytes)) : null);
     }
     const read = this.charts.get(partName)!;
     if (read === null) {

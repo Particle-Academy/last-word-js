@@ -36,7 +36,8 @@
  */
 
 import { phpTrim } from "../../util";
-import { UnsupportedFormatException } from "../../exceptions";
+import { UnsupportedFormatException, ArchiveRefused } from "../../exceptions";
+import { jsonBytes } from "../repeats";
 import { decodeCodePage, fromCodePoint } from "../code-page";
 import { CompoundFile, u16, u32 } from "./compound-file";
 
@@ -82,7 +83,11 @@ export class WordBinary {
   private fibFlags = 0;
   private fcLcb: [number, number][] = [];
 
-  constructor(file: CompoundFile) {
+  private copiedBytes = 0;
+  private seenBytes: Uint8Array | null = null;
+  private repeatedCharacter = false;
+
+  constructor(file: CompoundFile, private readonly maxRepeatedBytes = 20_000_000) {
     const document = file.stream("WordDocument");
     if (document === null) throw new Error("The compound file has no WordDocument stream.");
     this.document = document;
@@ -95,6 +100,7 @@ export class WordBinary {
     this.table = table;
 
     this.readPieces();
+    this.countCopies();
     this.readStyles();
     this.paragraphRuns = this.readFkps(13, true) as FkpRun<Partial<ParagraphProps>>[];
     this.characterRuns = this.readFkps(12, false) as FkpRun<Record<string, boolean>>[];
@@ -119,13 +125,15 @@ export class WordBinary {
       for (let cp = piece.cpStart; cp < cpEnd; cp++) {
         if (piece.compressed) {
           const fc = piece.fc + (cp - piece.cpStart);
-          if (fc >= d.length) return;
+          if (fc >= d.length) { this.repeatedCharacter = false; return; }
+          this.visit(fc, 1);
           yield { char: decodeCodePage([d[fc]!], 1252), fc };
           continue;
         }
 
         const fc = piece.fc + 2 * (cp - piece.cpStart);
-        if (fc + 2 > d.length) return;
+        if (fc + 2 > d.length) { this.repeatedCharacter = false; return; }
+        this.visit(fc, 2);
         const unit = u16(d, fc);
 
         if (pairedLow) {
@@ -144,6 +152,43 @@ export class WordBinary {
         yield { char: fromCodePoint(unit), fc };
       }
     }
+    this.repeatedCharacter = false;
+  }
+
+  private countCopies(): void {
+    const ranges: [number, number][] = [];
+    let total = 0;
+    for (const piece of this.pieces) {
+      const wanted = Math.max(0, Math.min(piece.cpEnd, this.textLengthValue) - piece.cpStart);
+      const width = piece.compressed ? 1 : 2;
+      const count = Math.min(wanted, Math.floor(Math.max(0, this.document.length - piece.fc) / width));
+      if (count > 0) { ranges.push([piece.fc, piece.fc + count * width]); total += count * width; }
+      if (count < wanted) break;
+    }
+    ranges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    let end = 0, unique = 0;
+    for (const [first, last] of ranges) { unique += Math.max(0, last - Math.max(first, end)); end = Math.max(end, last); }
+    this.copyBytes(total - unique);
+    if (this.copiedBytes > 0) this.seenBytes = new Uint8Array(Math.ceil(this.document.length / 8));
+  }
+
+  private visit(offset: number, width: number): void {
+    this.repeatedCharacter = false;
+    if (this.seenBytes === null) return;
+    for (let i = offset; i < offset + width; i++) {
+      const slot = Math.floor(i / 8), mask = 1 << (i % 8), value = this.seenBytes[slot]!;
+      this.repeatedCharacter ||= (value & mask) !== 0;
+      this.seenBytes[slot] = value | mask;
+    }
+  }
+
+  copyRecord(record: Record<string, unknown>): void {
+    if (this.repeatedCharacter) this.copyBytes(jsonBytes(record));
+  }
+
+  private copyBytes(bytes: number): void {
+    if (bytes > this.maxRepeatedBytes - this.copiedBytes) throw new ArchiveRefused("archive_limit", "maxRepeatedBytes", this.maxRepeatedBytes, this.maxRepeatedBytes + 1);
+    this.copiedBytes += bytes;
   }
 
   paragraphAt(fc: number): ParagraphProps {

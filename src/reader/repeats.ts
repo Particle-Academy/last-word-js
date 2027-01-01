@@ -22,6 +22,13 @@ export class Repeats {
 
   constructor(private readonly most: number = Repeats.DEFAULT_MAX_BYTES) {}
 
+  /** Additional derived text shares the existing model-copy budget. */
+  chargeBytes(bytes: number): boolean {
+    if (bytes > this.most - this.spent) return false;
+    this.spent += bytes;
+    return true;
+  }
+
   /** The content for one more place: itself the first time, then a copy, or null when that would be past the budget. */
   take<T extends object>(content: T): T | null {
     if (this.used.has(content)) return this.again(content);

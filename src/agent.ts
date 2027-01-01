@@ -164,7 +164,7 @@ function withoutDanglingLinks(doc: Doc): Doc {
 }
 
 /**
- * Read options, all about a .docx, but for the last two. Without the first two the read accepts every tracked
+ * Read options. Tracked-change options apply only to .docx. Without the first two the read accepts every tracked
  * change, and says so in `trackedChanges`.
  *
  * - `refuseTrackedChanges`: throw `TrackedChangesRefused` when the file holds any.
@@ -173,7 +173,10 @@ function withoutDanglingLinks(doc: Doc): Doc {
  * - `maxRepeatedBytes`: how much of the result may be repeats of what the file holds once (a
  *   header many sections show, a footnote marked twice, a chart drawn twice), in bytes of
  *   compact JSON with image data left out. 20,000,000 by default. The first use of each is
- *   free; a repeat past the budget is left out and counted in `unrepresented`.
+ *   free; a DOCX repeat past the budget is left out and counted in `unrepresented`.
+ *   Derived chart text shares it. ODT counts additional row/cell copies and explicit
+ *   spaces; legacy DOC counts repeated source bytes and additional record shells.
+ *   Those formats refuse the file with ArchiveRefused/maxRepeatedBytes past it.
  * - `maxAttributes`: how many attributes one XML element may have, in an .odt as well. 256
  *   by default; a file with more is refused with `ArchiveRefused`, whose `limit` says so.
  * - `maxNamespaceLookups`: the namespace declarations in scope, added up over the elements and
@@ -219,13 +222,13 @@ function readAny(bytes: Uint8Array, options: ReadOptions): Doc {
     case Format.DOCX:
       return new DocxReader(options).read(bytes);
     case Format.ODT:
-      return new OdtReader(options).read(bytes);
+      return new OdtReader(options, options.maxRepeatedBytes).read(bytes);
     case Format.RTF:
       return new RtfReader().read(bytes);
     case Format.DOC:
       // A compound file: DocReader reads a Word document and names anything
       // else (.xls, .ppt, .msg) itself, because only the container knows.
-      return new DocReader().read(bytes);
+      return new DocReader(options.maxRepeatedBytes).read(bytes);
     case Format.UNKNOWN:
       throw new UnsupportedFormatException(
         Format.UNKNOWN,

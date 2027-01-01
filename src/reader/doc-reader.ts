@@ -28,7 +28,7 @@
  * damaged container raises a plain `Error` naming what was wrong.
  */
 
-import { append, phpTrim } from "../util";
+import { phpTrim } from "../util";
 import { UnsupportedFormatException } from "../exceptions";
 import type { Block, Doc } from "../schema/types";
 import { CompoundFile } from "./doc/compound-file";
@@ -63,11 +63,13 @@ export class DocReader {
   private fields: Field[] = [];
   private word!: WordBinary;
 
+  constructor(private readonly maxRepeatedBytes = 20_000_000) {}
+
   read(bytes: Uint8Array): Doc {
     const file = CompoundFile.fromBytes(bytes);
     if (!file.hasStream("WordDocument")) throw notWord(file);
 
-    this.word = new WordBinary(file);
+    this.word = new WordBinary(file, this.maxRepeatedBytes);
     for (const character of this.word.characters()) this.consume(character.char, character.fc);
     // A document whose last paragraph lacks a mark still has that paragraph.
     if (this.runs.length > 0) this.endParagraph(this.word.paragraphAt(0), null);
@@ -77,11 +79,21 @@ export class DocReader {
     return { blocks: this.blocks };
   }
 
+  private record<T extends object>(into: T[], record: T): void {
+    const shell = { ...record } as Record<string, unknown>;
+    for (const [key, value] of Object.entries(shell)) {
+      if (key === "text") shell[key] = "";
+      else if (Array.isArray(value) && key !== "flags") shell[key] = [];
+    }
+    this.word.copyRecord(shell);
+    into.push(record);
+  }
+
   private consume(char: string, fc: number): void {
     switch (char) {
       case "\x13": // field begin
         // A field without a target of its own shows the one of the field around it.
-        this.fields.push({ instruction: "", inResult: false, link: this.fields[this.fields.length - 1]?.link ?? null });
+        this.record(this.fields, { instruction: "", inResult: false, link: this.fields[this.fields.length - 1]?.link ?? null });
         return;
       case "\x14": { // field separator: instruction done, result follows
         const top = this.fields[this.fields.length - 1];
@@ -114,7 +126,7 @@ export class DocReader {
         this.endParagraph(this.word.paragraphAt(fc), null);
         this.flushLists();
         this.flushTable();
-        this.blocks.push({ type: "pageBreak" } as Block);
+        this.record(this.blocks, { type: "pageBreak" } as Block);
         return;
       case "\x0B": // line break inside a paragraph
         this.append("\n", fc);
@@ -146,7 +158,7 @@ export class DocReader {
       last.text += text;
       return;
     }
-    this.runs.push({ text, flags, link });
+    this.record(this.runs, { text, flags, link });
   }
 
   private endParagraph(props: ParagraphProps, mark: "cell" | null): void {
@@ -161,15 +173,15 @@ export class DocReader {
       this.tableRows ??= [];
 
       if (mark === "cell" && props.rowEnd) {
-        this.tableRows.push(props.header ? { header: true, cells: this.rowCells } : { cells: this.rowCells });
+        this.record(this.tableRows, props.header ? { header: true, cells: this.rowCells } : { cells: this.rowCells });
         this.rowCells = [];
         this.cellBlocks = [];
         return;
       }
 
-      if (hasText) this.cellBlocks.push({ type: "paragraph", runs } as Block);
+      if (hasText) this.record(this.cellBlocks, { type: "paragraph", runs } as Block);
       if (mark === "cell") {
-        this.rowCells.push({ blocks: this.cellBlocks });
+        this.record(this.rowCells, { blocks: this.cellBlocks });
         this.cellBlocks = [];
       }
       return;
@@ -181,28 +193,28 @@ export class DocReader {
     if (props.ilfo > 0 && props.ilfo !== ILFO_NOT_A_LIST) {
       // Orderedness is the list's, read at its top level, as DocxReader reads a
       // numbering definition.
-      this.listEntries.push({ ilvl: props.ilvl, ordered: this.word.listIsOrdered(props.ilfo, 0), runs });
+      this.record(this.listEntries, { ilvl: props.ilvl, ordered: this.word.listIsOrdered(props.ilfo, 0), runs });
       return;
     }
 
     this.flushLists();
     const level = this.word.headingLevel(props.istd);
-    this.blocks.push(
+    this.record(this.blocks,
       (level !== null ? { type: "heading", level: Math.min(6, level), runs } : { type: "paragraph", runs }) as Block,
     );
   }
 
   private flushLists(): void {
     if (this.listEntries.length > 0) {
-      append(this.blocks, Structure.lists(this.listEntries));
+      for (const list of Structure.lists(this.listEntries)) this.record(this.blocks, list);
       this.listEntries = [];
     }
   }
 
   private flushTable(): void {
     if (this.tableRows === null) return;
-    if (this.rowCells.length > 0) this.tableRows.push({ cells: this.rowCells });
-    if (this.tableRows.length > 0) this.blocks.push({ type: "table", rows: this.tableRows } as Block);
+    if (this.rowCells.length > 0) this.record(this.tableRows, { cells: this.rowCells });
+    if (this.tableRows.length > 0) this.record(this.blocks, { type: "table", rows: this.tableRows } as Block);
     this.tableRows = null;
     this.rowCells = [];
     this.cellBlocks = [];

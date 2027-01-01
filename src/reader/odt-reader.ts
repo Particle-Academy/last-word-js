@@ -38,6 +38,8 @@ import { DOCUMENT, TEMPLATE, sourceKind, type SourceKind } from "../zip/office-t
 import { isElement, parseDom, textContent, type DomElement } from "./odt/xml-dom";
 import { declaresDoctype, decodePart } from "./part-xml";
 import { Structure, clamp, phpInt, type ListEntry } from "./structure";
+import { Repeats, jsonBytes } from "./repeats";
+import { ArchiveRefused } from "../exceptions";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -58,9 +60,14 @@ export class OdtReader {
   private automaticStyles = new Map<string, DomElement>();
   private listStyles = new Map<string, DomElement>();
   private repeatedCells = 0;
+  private repeatedBytes = 0;
+  private ownStyles = new Map<string, { parent: string; values: Record<string, boolean | null> }>();
+  private styleProperties = new Map<string, Map<string, [boolean | null, number]>>();
+  private breakProperties = new Map<string, Map<string, boolean>>();
+  private orderedStyles = new Map<string, boolean>();
   private sourceKind: SourceKind = DOCUMENT;
 
-  constructor(private readonly options: XmlLimits = {}) {}
+  constructor(private readonly options: XmlLimits = {}, private readonly maxRepeatedBytes = Repeats.DEFAULT_MAX_BYTES) {}
 
   read(bytes: Uint8Array): Doc {
     const parts = this.parts(bytes);
@@ -69,6 +76,11 @@ export class OdtReader {
     this.automaticStyles = new Map();
     this.listStyles = new Map();
     this.repeatedCells = 0;
+    this.repeatedBytes = 0;
+    this.ownStyles.clear();
+    this.styleProperties.clear();
+    this.breakProperties.clear();
+    this.orderedStyles.clear();
     this.indexStyles(content, true);
     const styles = parse(parts["styles.xml"], "styles.xml", false);
     if (styles !== null) this.indexStyles(styles, false);
@@ -119,45 +131,84 @@ export class OdtReader {
 
   /** Direct formatting from an automatic style and its automatic parents. */
   private flags(styleName: string): Record<string, boolean> {
-    const flags: Record<string, boolean> = {};
-    const seen = new Set<string>();
-    let name = styleName;
-    while (name !== "" && this.automaticStyles.has(name) && !seen.has(name)) {
-      seen.add(name);
-      const style = this.automaticStyles.get(name)!;
-      const props = child(style, "text-properties");
-      if (props !== null) {
-        const weight = props.attrs.get("fo:font-weight") ?? "";
-        if (weight !== "" && flags.bold === undefined) {
-          flags.bold = weight === "bold" || (isNumeric(weight) && Math.trunc(Number(weight)) >= 600);
-        }
-        const italic = props.attrs.get("fo:font-style") ?? "";
-        if (italic !== "" && flags.italic === undefined) flags.italic = italic === "italic" || italic === "oblique";
-        const underline = props.attrs.get("style:text-underline-style") ?? "";
-        if (underline !== "" && flags.underline === undefined) flags.underline = underline !== "none";
-        const strike = props.attrs.get("style:text-line-through-style") ?? "";
-        if (strike !== "" && flags.strike === undefined) flags.strike = strike !== "none";
-      }
-      name = style.attrs.get("style:parent-style-name") ?? "";
-    }
-
+    const found: [string, number, number][] = [];
+    ["bold", "italic", "underline", "strike"].forEach((key, rank) => {
+      const [value, distance] = this.styleProperty(styleName, key);
+      if (value === true) found.push([key, distance, rank]);
+    });
+    // Preserve nearest-declaration order as well as its values.
+    found.sort((a, b) => a[1] - b[1] || a[2] - b[2]);
     const out: Record<string, boolean> = {};
-    for (const [key, on] of Object.entries(flags)) if (on) out[key] = true;
+    for (const [key] of found) out[key] = true;
     return out;
   }
 
+  private styleProperty(name: string, key: string): [boolean | null, number] {
+    const path: string[] = [], seen = new Set<string>();
+    let answer: [boolean | null, number] = [null, 0];
+    const remember = (id: string, value: [boolean | null, number]) => {
+      let properties = this.styleProperties.get(id);
+      if (properties === undefined) this.styleProperties.set(id, properties = new Map());
+      properties.set(key, value);
+    };
+    while (this.automaticStyles.has(name) && !seen.has(name)) {
+      const known = this.styleProperties.get(name)?.get(key);
+      if (known !== undefined) { answer = known; break; }
+      seen.add(name);
+      let own = this.ownStyles.get(name);
+      if (own === undefined) {
+        const style = this.automaticStyles.get(name)!, props = child(style, "text-properties");
+        const weight = props?.attrs.get("fo:font-weight") ?? "", italic = props?.attrs.get("fo:font-style") ?? "";
+        const underline = props?.attrs.get("style:text-underline-style") ?? "", strike = props?.attrs.get("style:text-line-through-style") ?? "";
+        own = { parent: style.attrs.get("style:parent-style-name") ?? "", values: {
+          bold: weight === "" ? null : weight === "bold" || (isNumeric(weight) && Math.trunc(Number(weight)) >= 600),
+          italic: italic === "" ? null : italic === "italic" || italic === "oblique",
+          underline: underline === "" ? null : underline !== "none", strike: strike === "" ? null : strike !== "none",
+        } };
+        this.ownStyles.set(name, own);
+      }
+      const value = own.values[key] ?? null;
+      if (value !== null) { answer = [value, 0]; remember(name, answer); break; }
+      path.push(name); name = own.parent;
+    }
+    for (let i = path.length - 1; i >= 0; i--) {
+      answer = [answer[0], answer[0] === null ? 0 : answer[1] + 1];
+      remember(path[i]!, answer);
+    }
+    return answer;
+  }
+
+  private repeatBytes(bytes: number): void {
+    if (bytes > this.maxRepeatedBytes - this.repeatedBytes) throw new ArchiveRefused("archive_limit", "maxRepeatedBytes", this.maxRepeatedBytes, this.maxRepeatedBytes + 1);
+    this.repeatedBytes += bytes;
+  }
+
   private breaks(styleName: string, attribute: string): boolean {
+    const known = this.breakProperties.get(styleName)?.get(attribute);
+    if (known !== undefined) return known;
     const style = this.automaticStyles.get(styleName);
-    const props = style !== undefined ? child(style, "paragraph-properties") : null;
-    return props !== null && props.attrs.get(attribute) === "page";
+    if (style === undefined) return false;
+    const props = child(style, "paragraph-properties");
+    const result = props !== null && props.attrs.get(attribute) === "page";
+    let properties = this.breakProperties.get(styleName);
+    if (properties === undefined) this.breakProperties.set(styleName, properties = new Map());
+    properties.set(attribute, result);
+    return result;
   }
 
   private listIsOrdered(listStyleName: string): boolean {
+    const known = this.orderedStyles.get(listStyleName);
+    if (known !== undefined) return known;
     const style = this.listStyles.get(listStyleName);
     if (style === undefined) return false;
     for (const level of style.children) {
-      if (isElement(level) && level.attrs.get("text:level") === "1") return level.local === "list-level-style-number";
+      if (isElement(level) && level.attrs.get("text:level") === "1") {
+        const ordered = level.local === "list-level-style-number";
+        this.orderedStyles.set(listStyleName, ordered);
+        return ordered;
+      }
     }
+    this.orderedStyles.set(listStyleName, false);
     return false;
   }
 
@@ -250,7 +301,9 @@ export class OdtReader {
           if (rowSpan > 1) out.rowSpan = Math.min(rowSpan, MAX_REPEAT);
           const repeat = Math.max(1, Math.min(phpInt(cell.attrs.get("table:number-columns-repeated")), MAX_REPEAT));
           cells.push(out);
+          const copyBytes = repeat > 1 ? jsonBytes(out) : 0;
           for (let i = 1; i < repeat && this.repeatedCells < MAX_REPEATED_CELLS; i++) {
+            this.repeatBytes(copyBytes);
             cells.push(out);
             this.repeatedCells++;
           }
@@ -261,7 +314,9 @@ export class OdtReader {
         const hasContent = cells.some((c) => c.blocks.length > 0);
         const repeat = hasContent ? Math.max(1, Math.min(phpInt(node.attrs.get("table:number-rows-repeated")), MAX_REPEAT)) : 1;
         rows.push(row);
+        const copyBytes = repeat > 1 ? jsonBytes(row) : 0;
         for (let i = 1; i < repeat && this.repeatedCells < MAX_REPEATED_CELLS; i++) {
+          this.repeatBytes(copyBytes);
           rows.push(row);
           this.repeatedCells += Math.max(1, cells.length);
         }
@@ -316,6 +371,7 @@ export class OdtReader {
         }
         case "s": {
           const count = Math.max(1, Math.min(phpInt(child.attrs.get("text:c") || "1"), MAX_REPEAT));
+          this.repeatBytes(count - 1);
           push(out, " ".repeat(count), flags, link, false);
           break;
         }

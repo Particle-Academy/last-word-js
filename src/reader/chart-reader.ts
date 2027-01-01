@@ -8,7 +8,8 @@
  * not XML -- returns null and the reader skips the drawing.
  */
 import { append } from "../util";
-import { at, el, els, parseXml, type XmlNode } from "./xml";
+import { at, el, els, parseXml, textOf, type XmlNode } from "./xml";
+import { Repeats } from "./repeats";
 import { DEFAULT_PALETTE, chartParseNum } from "../helpers/chart";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -20,7 +21,11 @@ export const NS_CHARTEX = "http://schemas.microsoft.com/office/drawing/2014/char
 
 const KINDS: Record<string, "bar" | "line" | "pie"> = { barChart: "bar", lineChart: "line", pieChart: "pie" };
 
-export function readChart(xml: string): { option: Record<string, Any>; numberFormat: string | null } | null {
+export function readChart(xml: string, takeBytes?: (bytes: number) => boolean): { option: Record<string, Any>; numberFormat: string | null } | null {
+  if (takeBytes === undefined) {
+    const budget = new Repeats();
+    takeBytes = bytes => budget.chargeBytes(bytes);
+  }
   let root: XmlNode | null;
   try {
     root = parseXml(xml);
@@ -45,7 +50,22 @@ export function readChart(xml: string): { option: Record<string, Any>; numberFor
   if (sers.length === 0) return null;
   const categories = points(sers[0]!, "cat");
 
-  const series = sers.map((ser, idx) => readSeries(ser, idx, kind, stacked, categories));
+  const series: Record<string, Any>[] = [];
+  const sizes = new Map<number, number>(), utf8 = new TextEncoder();
+  for (const [idx, ser] of sers.entries()) {
+    const one = readSeries(ser, idx, kind, stacked, categories);
+    if (kind === "pie") {
+      let needed = 0;
+      for (let i = 0; i < one.data.length; i++) {
+        let size = sizes.get(i);
+        if (size === undefined) sizes.set(i, size = utf8.encode(one.data[i].name ?? "").length);
+        needed += size;
+      }
+      const cat = el(ser, "cat"), stored = cat ? utf8.encode(textOf(cat)).length : 0;
+      if (needed > stored && !takeBytes(needed - stored)) return null;
+    }
+    series.push(one);
+  }
 
   const option: Record<string, Any> = {};
   const title = titleText(el(chart, "title"));
