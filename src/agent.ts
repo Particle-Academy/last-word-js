@@ -37,10 +37,10 @@ import { DocxWriter } from "./writer/docx-writer";
 import { allRuns, foldCase, mapRuns } from "./schema/run-walk";
 import { NamedImages, type ImageOptions } from "./writer/named-images";
 import { convert as convertOfficeTemplate, type SourceKind } from "./zip/office-template";
-import { xmlLimits, type XmlLimits } from "./zip/source-archive";
+import { archiveLimits, xmlLimits, type ArchiveLimits, type XmlLimits } from "./zip/source-archive";
 
 /** This package's own version, pinned to package.json by `version.test.ts`. */
-export const VERSION = "0.21.1";
+export const VERSION = "0.21.2";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -182,7 +182,7 @@ function withoutDanglingLinks(doc: Doc): Doc {
  * - `maxNamespaceLookups`: the namespace declarations in scope, added up over the elements and
  *   attributes of a file, an .odt as well. 250,000,000 by default; refused the same way.
  */
-export interface ReadOptions {
+export interface ReadOptions extends ArchiveLimits {
   refuseTrackedChanges?: boolean;
   preserveTrackedChanges?: boolean;
   maxRepeatedBytes?: number;
@@ -203,7 +203,11 @@ function readOptions(options: ReadOptions = {}): ReadOptions {
     throw new TypeError("The read options refuseTrackedChanges and preserveTrackedChanges cannot both be true: one refuses revisions, the other keeps them.");
   }
   if (!Number.isInteger(maxRepeatedBytes) || maxRepeatedBytes <= 0) throw new TypeError("The read option maxRepeatedBytes must be a whole number above 0.");
-  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes, ...checkedXmlLimits(options) };
+  const limits = archiveLimits(options);
+  for (const [name, value] of Object.entries(limits)) {
+    if (!Number.isSafeInteger(value) || value < 1) throw new TypeError(`The option ${name} must be a whole number, 1 or more.`);
+  }
+  return { refuseTrackedChanges, preserveTrackedChanges, maxRepeatedBytes, ...limits };
 }
 
 /** The options that limit the XML of a package, checked. */

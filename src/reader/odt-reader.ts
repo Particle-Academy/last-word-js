@@ -33,7 +33,7 @@
 import { append, phpTrim, trimEndOf, trimStartOf } from "../util";
 import { Schema } from "../schema/schema";
 import type { Block, Doc } from "../schema/types";
-import { SourceArchive, xmlLimits, type XmlLimits } from "../zip/source-archive";
+import { SourceArchive, archiveLimits, type ArchiveLimits } from "../zip/source-archive";
 import { DOCUMENT, TEMPLATE, sourceKind, type SourceKind } from "../zip/office-template";
 import { isElement, parseDom, textContent, type DomElement } from "./odt/xml-dom";
 import { declaresDoctype, decodePart } from "./part-xml";
@@ -67,7 +67,7 @@ export class OdtReader {
   private orderedStyles = new Map<string, boolean>();
   private sourceKind: SourceKind = DOCUMENT;
 
-  constructor(private readonly options: XmlLimits = {}, private readonly maxRepeatedBytes = Repeats.DEFAULT_MAX_BYTES) {}
+  constructor(private readonly options: ArchiveLimits = {}, private readonly maxRepeatedBytes = Repeats.DEFAULT_MAX_BYTES) {}
 
   read(bytes: Uint8Array): Doc {
     const parts = this.parts(bytes);
@@ -101,7 +101,7 @@ export class OdtReader {
   // ─── Archive ──────────────────────────────────────────────────────────
 
   private parts(bytes: Uint8Array): Record<string, string> {
-    const source = SourceArchive.open(bytes, { maxPartBytes: MAX_PART_BYTES, ...xmlLimits(this.options) });
+    const source = SourceArchive.open(bytes, { maxPartBytes: MAX_PART_BYTES, ...archiveLimits(this.options) });
     this.sourceKind = sourceKind(source);
     const entries: Record<string, Uint8Array> = Object.create(null);
     for (const name of ["content.xml", "styles.xml", "meta.xml"]) {

@@ -12,7 +12,7 @@
 import { base64Encode } from "../helpers/image-size";
 import { ByText } from "../helpers/by-text";
 import type { Block, Doc, DocStyles, ListItem, Revision, Run, TrackedChangeCounts, UnrepresentedNote } from "../schema/types";
-import { SourceArchive, xmlLimits, type XmlLimits } from "../zip/source-archive";
+import { SourceArchive, archiveLimits, type ArchiveLimits } from "../zip/source-archive";
 import { TEMPLATE, sourceKind } from "../zip/office-template";
 import { decodePart } from "./part-xml";
 import { at, descendants, el, els, parseXml, textOf, type XmlNode } from "./xml";
@@ -255,7 +255,7 @@ export class DocxReader {
   private marksGone = false;
 
   /** `refuseTrackedChanges` throws on a file that holds any; `preserveTrackedChanges` keeps them in the model; `maxRepeatedBytes`: see `Repeats`. */
-  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean; maxRepeatedBytes?: number } & XmlLimits = {}) {}
+  constructor(private readonly options: { refuseTrackedChanges?: boolean; preserveTrackedChanges?: boolean; maxRepeatedBytes?: number } & ArchiveLimits = {}) {}
 
   private parts: Record<string, Uint8Array> = {};
   /** The same parts; one that is parsed comes from here, which checks it. */
@@ -389,7 +389,7 @@ export class DocxReader {
   private sectionTargets: Record<string, Record<string, string>> = { header: {}, footer: {} };
 
   read(bytes: Uint8Array): Doc {
-    const source = SourceArchive.open(bytes, xmlLimits(this.options));
+    const source = SourceArchive.open(bytes, archiveLimits(this.options));
     this.source = source;
     const kind = sourceKind(source);
     this.parts = Object.create(null) as Record<string, Uint8Array>;

@@ -1,5 +1,29 @@
 # @particle-academy/last-word
 
+## Archive read settings
+
+`read()` and its bytes alias pass these existing archive budgets to the DOCX
+and ODT readers. Defaults and document results are unchanged. Pass the settings
+as read options (Python: keyword arguments):
+
+| Setting | Default | What it limits |
+| --- | ---: | --- |
+| `maxArchiveBytes` | 67,108,864 | Input archive bytes; also local path bytes where supported. |
+| `maxEntries` | 16,384 | ZIP members. |
+| `maxPartBytes` | 67,108,864 | Uncompressed bytes in one member. |
+| `maxExpandedBytes` | 268,435,456 | Uncompressed bytes across all members. |
+| `maxCompressionRatio` | 1,000 | Uncompressed/compressed ratio of one member. |
+
+All are positive integers. A refusal names the camelCase setting in `limit`,
+its configured value in `max`, and the required value in `actual`. Increase
+that setting only for a trusted file after measuring the app's memory budget.
+Where the API accepts a local filename, `maxArchiveBytes` bounds the file before
+it is loaded; raising it for a tiny file does not allocate that ceiling.
+
+The Markdown reader keeps the format's existing ceiling of 120 nested quotes.
+That follows the writable document format, rather than an app resource setting.
+
+
 ## XML and model budgets
 
 Before constructing an XML tree, reads and template operations count the unique
