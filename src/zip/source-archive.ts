@@ -132,70 +132,129 @@ export class SourceArchive {
 function index(bytes: Uint8Array, limits: Required<ArchiveLimits>): [Part[], Uint8Array] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const bounds = (at: number, size: number, end = bytes.length): void => {
-    if (at < 0 || size < 0 || at + size > end || at + size > bytes.length) corrupt();
+    if (!Number.isSafeInteger(at) || !Number.isSafeInteger(size) || at < 0 || size < 0 || at + size > end || at + size > bytes.length) corrupt();
   };
   const u16 = (at: number): number => { bounds(at, 2); return view.getUint16(at, true); };
   const u32 = (at: number): number => { bounds(at, 4); return view.getUint32(at, true); };
+  const u64 = (at: number): number => {
+    const low = u32(at), high = u32(at + 4);
+    if (high > 0x1fffff) corrupt(); // Never round a wide value into a small offset or size.
+    return low + high * 4294967296;
+  };
+  const same64 = (at: number, value: number): boolean =>
+    u32(at) === value % 4294967296 && u32(at + 4) === Math.floor(value / 4294967296);
   let end = -1;
   for (let at = bytes.length - 22; at >= Math.max(0, bytes.length - 65557); at--) {
-    if (u32(at) === 0x06054b50 && at + 22 + u16(at + 20) === bytes.length && u32(at + 16) + u32(at + 12) === at) {
+    if (u32(at) === 0x06054b50 && at + 22 + u16(at + 20) === bytes.length
+      && (u32(at + 16) + u32(at + 12) === at || (at >= 20 && u32(at - 20) === 0x07064b50))) {
       end = at; break;
     }
   }
   if (end === -1) corrupt();
-  const count = u16(end + 10), directory = u32(end + 16);
-  if (u16(end + 4) !== 0 || u16(end + 6) !== 0 || u16(end + 8) !== count || count === 65535) throw new ArchiveRefused("archive_unsupported");
+  let count = u16(end + 10), directorySize = u32(end + 12), directory = u32(end + 16), directoryEnd = end;
+  if (u16(end + 4) !== 0 || u16(end + 6) !== 0) throw new ArchiveRefused("archive_unsupported");
+  if (end >= 20 && u32(end - 20) === 0x07064b50) {
+    const locator = end - 20;
+    if (u32(locator + 4) !== 0 || u32(locator + 16) !== 1) throw new ArchiveRefused("archive_unsupported");
+    const record = u64(locator + 8);
+    bounds(record, 56, locator);
+    const length = u64(record + 4);
+    if (u32(record) !== 0x06064b50 || length < 44 || record + 12 + length !== locator) corrupt();
+    if (u16(record + 14) > 45 || u32(record + 16) !== 0 || u32(record + 20) !== 0) throw new ArchiveRefused("archive_unsupported");
+    const actual = [u64(record + 24), u64(record + 32), u64(record + 40), u64(record + 48)];
+    [u16(end + 8), count, directorySize, directory].forEach((value, i) => {
+      if (value !== (i < 2 ? 0xffff : 0xffffffff) && value !== actual[i]) corrupt();
+    });
+    if (actual[0] !== actual[1] || actual[3]! + actual[2]! !== record) corrupt();
+    count = actual[1]!; directorySize = actual[2]!; directory = actual[3]!; directoryEnd = record;
+  } else if (u16(end + 8) !== count || count === 0xffff || directorySize === 0xffffffff
+    || directory === 0xffffffff || directory + directorySize !== end) corrupt();
   if (count > limits.maxEntries) throw new ArchiveRefused("archive_limit", "maxEntries", limits.maxEntries, count);
-  if (end - directory < count * 46) corrupt();
+  if (directoryEnd - directory < count * 46) corrupt();
   const records: Part[] = [], seen = new Set<string>(), regions: [number, number][] = [];
   let at = directory, expanded = 0;
-  const extra = (start: number, length: number): void => {
+  const extra = (start: number, length: number): [number, number] | null => {
     const finish = start + length;
+    let zip64: [number, number] | null = null;
     while (start < finish) {
       bounds(start, 4, finish);
       const id = u16(start), size = u16(start + 2);
       bounds(start + 4, size, finish);
-      if (id === 1 || id === 0x9901) throw new ArchiveRefused("archive_unsupported");
+      if (id === 0x9901) throw new ArchiveRefused("archive_unsupported");
+      if (id === 1) {
+        if (zip64 !== null) corrupt();
+        zip64 = [start + 4, size];
+      }
       start += 4 + size;
     }
+    return zip64;
   };
   for (let i = 0; i < count; i++) {
-    bounds(at, 46, end);
+    bounds(at, 46, directoryEnd);
     if (u32(at) !== 0x02014b50) corrupt();
-    const flags = u16(at + 8), method = u16(at + 10), crc = u32(at + 16);
-    const compressed = u32(at + 20), size = u32(at + 24), local = u32(at + 42);
+    const version = u16(at + 6), flags = u16(at + 8), method = u16(at + 10), crc = u32(at + 16);
     const nameLength = u16(at + 28), extraLength = u16(at + 30), commentLength = u16(at + 32);
-    if ((flags & ~0x080e) !== 0 || ![0, 8].includes(method) || (method === 0 && (flags & 6) !== 0)
-      || u16(at + 34) !== 0 || [compressed, size, local].includes(0xffffffff) || u16(at + 6) > 20) throw new ArchiveRefused("archive_unsupported");
-    bounds(at + 46, nameLength + extraLength + commentLength, end);
+    if ((flags & ~0x080e) !== 0 || ![0, 8].includes(method) || (method === 0 && (flags & 6) !== 0) || version > 45) throw new ArchiveRefused("archive_unsupported");
+    bounds(at + 46, nameLength + extraLength + commentLength, directoryEnd);
     const name = partName(bytes.subarray(at + 46, at + 46 + nameLength), flags);
     if (seen.has(name)) throw new ArchiveRefused("archive_duplicate");
-    seen.add(name); expanded += size;
+    seen.add(name);
+    const central64 = extra(at + 46 + nameLength, extraLength);
+    const values = [u32(at + 24), u32(at + 20), u32(at + 42), u16(at + 34)];
+    let offset = 0;
+    for (let key = 0; key < values.length; key++) {
+      if (values[key] === (key === 3 ? 0xffff : 0xffffffff)) {
+        if (central64 === null || version < 45) corrupt();
+        const width = key === 3 ? 4 : 8;
+        bounds(central64![0] + offset, width, central64![0] + central64![1]);
+        values[key] = width === 4 ? u32(central64![0] + offset) : u64(central64![0] + offset);
+        offset += width;
+      }
+    }
+    if (central64 !== null && offset !== central64[1]) corrupt();
+    const [size, compressed, local, disk] = values as [number, number, number, number];
+    if (disk !== 0) throw new ArchiveRefused("archive_unsupported");
+    expanded += size;
+    if (!Number.isSafeInteger(expanded)) corrupt();
     if (size > limits.maxPartBytes) throw new ArchiveRefused("archive_limit", "maxPartBytes", limits.maxPartBytes, size);
     if (expanded > limits.maxExpandedBytes) throw new ArchiveRefused("archive_limit", "maxExpandedBytes", limits.maxExpandedBytes, expanded);
     if (size > Math.max(1, compressed) * limits.maxCompressionRatio) throw new ArchiveRefused("archive_limit", "maxCompressionRatio", limits.maxCompressionRatio, Math.ceil(size / Math.max(1, compressed)));
     if (method === 0 && compressed !== size) corrupt();
-    extra(at + 46 + nameLength, extraLength);
     bounds(local, 30, directory);
-    if (u32(local) !== 0x04034b50 || u16(local + 4) !== u16(at + 6) || u16(local + 6) !== flags || u16(local + 8) !== method) corrupt();
+    if (u32(local) !== 0x04034b50 || u16(local + 4) !== version || u16(local + 6) !== flags || u16(local + 8) !== method) corrupt();
     const localName = u16(local + 26), localExtra = u16(local + 28);
     const start = local + 30 + localName + localExtra;
     bounds(local + 30, localName + localExtra + compressed, directory);
     const rawName = bytes.subarray(local + 30, local + 30 + localName);
     const centralName = bytes.subarray(at + 46, at + 46 + nameLength);
     if (rawName.length !== centralName.length || !rawName.every((byte, pos) => byte === centralName[pos])) corrupt();
-    extra(local + 30 + localName, localExtra);
-    for (const [offset, expected] of [[14, crc], [18, compressed], [22, size]]) {
-      const value = u32(local + offset!);
-      if (value !== expected && !((flags & 8) !== 0 && value === 0)) corrupt();
+    const local64 = extra(local + 30 + localName, localExtra);
+    if (local64 !== null && (local64[1] !== 16 || version < 45)) corrupt();
+    const streamed = (flags & 8) !== 0;
+    for (const [field, expected] of [[14, crc], [18, compressed], [22, size]] as const) {
+      let value = u32(local + field);
+      if (field !== 14 && value === 0xffffffff) {
+        if (local64 === null) corrupt();
+        value = u64(local64![0] + (field === 22 ? 0 : 8));
+      }
+      if (value !== expected && !(streamed && value === 0)) corrupt();
+    }
+    if (local64 !== null) {
+      for (const [field, expected] of [[0, size], [8, compressed]] as const) {
+        const value = u64(local64[0] + field);
+        if (value !== expected && !(streamed && value === 0)) corrupt();
+      }
     }
     let finish = start + compressed;
-    if ((flags & 8) !== 0) {
+    if (streamed) {
+      const wide = local64 !== null || central64 !== null, length = wide ? 20 : 12;
       let found = false;
       for (const prefix of [0, 4]) {
-        if (finish + prefix + 12 <= directory && (prefix === 0 || u32(finish) === 0x08074b50)
-          && u32(finish + prefix) === crc && u32(finish + prefix + 4) === compressed && u32(finish + prefix + 8) === size) {
-          finish += prefix + 12; found = true; break;
+        if (finish + prefix + length <= directory && (prefix === 0 || u32(finish) === 0x08074b50)
+          && u32(finish + prefix) === crc
+          && (wide ? same64(finish + prefix + 4, compressed) : u32(finish + prefix + 4) === compressed)
+          && (wide ? same64(finish + prefix + 12, size) : u32(finish + prefix + 8) === size)) {
+          finish += prefix + length; found = true; break;
         }
       }
       if (!found) corrupt();
@@ -205,7 +264,7 @@ function index(bytes: Uint8Array, limits: Required<ArchiveLimits>): [Part[], Uin
     regions.push([local, finish]);
     at += 46 + nameLength + extraLength + commentLength;
   }
-  if (at !== end) corrupt();
+  if (at !== directoryEnd) corrupt();
   regions.sort((a, b) => a[0] - b[0]);
   let previous = 0;
   for (const [start, finish] of regions) { if (start < previous) corrupt(); previous = finish; }

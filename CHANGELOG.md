@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read setting deliberately for trusted files that need a larger budget;
   the existing defaults are unchanged. Local path reads use `maxArchiveBytes`.
 
+### Fixed
+
+- Files whose writer streams its output (small ZIP64 archives) open again.
+
 ## [0.21.1] - 2027-01-01
 
 ### Security

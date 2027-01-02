@@ -317,7 +317,7 @@ function rebuild(zip: SourceArchive, replacements: Map<string, Uint8Array>): Uin
     const data = replacements.get(entry.name);
     if (data === undefined) {
       const record = new Uint8Array(original.subarray(entry.central, entry.central + entry.centralLength));
-      new DataView(record.buffer, record.byteOffset, record.byteLength).setUint32(42, offsets.get(entry.name)!, true);
+      relocateCentral(record, offsets.get(entry.name)!);
       push(record);
       continue;
     }
@@ -408,4 +408,25 @@ function fromLatin1(s: string): Uint8Array {
   const out = new Uint8Array(s.length);
   for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i) & 0xff;
   return out;
+}
+
+/** Keep a verified ZIP64 record's offset in its existing 64-bit slot. */
+function relocateCentral(record: Uint8Array, offset: number): void {
+  const view = new DataView(record.buffer, record.byteOffset, record.byteLength);
+  if (view.getUint32(42, true) !== 0xffffffff) {
+    view.setUint32(42, offset, true);
+    return;
+  }
+  let at = 46 + view.getUint16(28, true);
+  const end = at + view.getUint16(30, true);
+  while (at < end) {
+    if (view.getUint16(at, true) === 1) {
+      const slot = at + 4 + (view.getUint32(24, true) === 0xffffffff ? 8 : 0) + (view.getUint32(20, true) === 0xffffffff ? 8 : 0);
+      view.setUint32(slot, offset % 4294967296, true);
+      view.setUint32(slot + 4, Math.floor(offset / 4294967296), true);
+      return;
+    }
+    at += 4 + view.getUint16(at + 2, true);
+  }
+  throw new Error("Verified ZIP64 offset is missing.");
 }
